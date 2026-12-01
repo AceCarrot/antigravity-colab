@@ -17,6 +17,7 @@ Features:
 import argparse
 import json
 import mimetypes
+import os
 import re
 import shutil
 import subprocess
@@ -32,6 +33,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = REPO_ROOT / "outputs"
 PIPELINE_STATE_FILE = OUTPUT_DIR / "pipeline_state.json"
 PIPELINE_HISTORY_FILE = OUTPUT_DIR / "pipeline_history.json"
+CU_LEDGER_FILE = OUTPUT_DIR / "cu_ledger.json"
+USD_PER_CU = 0.10
 
 _CACHE_LOCK = threading.Lock()
 _TELEMETRY_CACHE: dict = {"updated_at": 0.0, "data": None}
@@ -102,6 +105,108 @@ def parse_sessions(text: str) -> list[dict]:
                 }
             )
     return sessions
+
+
+def _load_ledger() -> dict:
+    if CU_LEDGER_FILE.exists():
+        try:
+            data = json.loads(CU_LEDGER_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("active", None)
+                data.setdefault("history", [])
+                return data
+        except Exception:
+            pass
+    return {"active": None, "history": []}
+
+
+def _save_ledger(ledger: dict) -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    CU_LEDGER_FILE.write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def update_cu_ledger(control: dict) -> dict:
+    """Automatically track per-boot CU consumption for both current and historical sessions."""
+    balance = control.get("usage", {}).get("balance")
+    sessions = control.get("sessions", [])
+    online = control.get("online", False)
+    now_ts = time.time()
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+
+    with _CACHE_LOCK:
+        ledger = _load_ledger()
+        active = ledger.get("active")
+        changed = False
+
+        if online and sessions:
+            s0 = sessions[0]
+            sname = s0.get("name", "session")
+            hw = s0.get("hardware", "GPU")
+
+            # Close previous active session if a different session is now running
+            if active and active.get("session") != sname:
+                end_bal = balance if balance is not None else active.get("current_balance", active.get("start_balance"))
+                spent = round(max(0.0, (active.get("start_balance") or 0.0) - (end_bal or 0.0)), 3)
+                active["ended_at"] = now_str
+                active["end_balance"] = end_bal
+                active["spent_cu"] = spent
+                active["est_usd"] = round(spent * USD_PER_CU, 3)
+                active["duration_min"] = round(max(0.1, (now_ts - active.get("started_ts", now_ts)) / 60.0), 1)
+                ledger["history"].insert(0, active)
+                ledger["history"] = ledger["history"][:50]
+                active = None
+                changed = True
+
+            if not active and balance is not None:
+                active = {
+                    "session": sname,
+                    "hardware": hw,
+                    "started_at": now_str,
+                    "started_ts": now_ts,
+                    "start_balance": balance,
+                    "current_balance": balance,
+                    "spent_cu": 0.0,
+                    "est_usd": 0.0,
+                    "duration_min": 0.0,
+                }
+                ledger["active"] = active
+                changed = True
+            elif active and balance is not None:
+                spent = round(max(0.0, (active.get("start_balance") or balance) - balance), 3)
+                active["current_balance"] = balance
+                active["spent_cu"] = spent
+                active["est_usd"] = round(spent * USD_PER_CU, 3)
+                active["duration_min"] = round(max(0.0, (now_ts - active.get("started_ts", now_ts)) / 60.0), 1)
+                active["hardware"] = hw
+                ledger["active"] = active
+                changed = True
+        else:
+            # Machine is offline: finalize any previously open boot record
+            if active:
+                end_bal = balance if balance is not None else active.get("current_balance", active.get("start_balance"))
+                spent = round(max(0.0, (active.get("start_balance") or 0.0) - (end_bal or 0.0)), 3)
+                active["ended_at"] = now_str
+                active["end_balance"] = end_bal
+                active["spent_cu"] = spent
+                active["est_usd"] = round(spent * USD_PER_CU, 3)
+                active["duration_min"] = round(max(0.1, (now_ts - active.get("started_ts", now_ts)) / 60.0), 1)
+                ledger["history"].insert(0, active)
+                ledger["history"] = ledger["history"][:50]
+                ledger["active"] = None
+                changed = True
+
+        if changed:
+            _save_ledger(ledger)
+
+        hist_total_cu = round(sum(float(x.get("spent_cu") or 0.0) for x in ledger["history"]), 3)
+        cur_cu = float(ledger["active"].get("spent_cu") or 0.0) if ledger.get("active") else 0.0
+        total_cu = round(hist_total_cu + cur_cu, 3)
+        return {
+            "active": ledger.get("active"),
+            "history": ledger.get("history", []),
+            "total_cu": total_cu,
+            "total_usd": round(total_cu * USD_PER_CU, 2),
+        }
 
 
 def get_control_plane(force: bool = False) -> dict:
@@ -534,6 +639,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <span id="autoStopLabel" style="color:var(--muted);">⏱ 闲置自动关机：检测中...</span>
       <button class="btn-ghost" style="padding:4px 10px;font-size:11.5px;" id="btnToggleAutoStop" onclick="toggleAutoStop()">切换自动关机</button>
       <button class="btn-ghost" style="padding:4px 10px;font-size:11.5px;" onclick="refreshAll(true)">↻ 立即刷新</button>
+      <button class="btn-ghost" style="padding:4px 10px;font-size:11.5px;color:#fca5a5;border-color:rgba(239,68,68,0.35);" onclick="shutdownDashboard()">✕ 退出面板 (释放端口)</button>
     </div>
   </div>
 
@@ -543,6 +649,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="metric-label"><span>Compute Units 余额</span><span class="badge" id="burnRate">-- CU/hr</span></div>
       <div class="metric-value" id="cuBalance">--</div>
       <div class="metric-sub" id="cuRunway">预计可用：--</div>
+      <div class="metric-sub" id="cuSessionCost" style="margin-top:4px;color:#7dd3fc;">本次开机已耗：0.00 CU · 累计：0.00 CU</div>
       <div class="bar-track"><div class="bar-fill" id="cuBar"></div></div>
     </div>
 
@@ -586,6 +693,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <span class="badge" id="historyCount">0 条</span>
         </summary>
         <div id="historyList" style="font-size:12px;color:var(--muted);">暂无历史任务</div>
+      </details>
+      <details class="drawer" id="ledgerDrawer">
+        <summary>
+          <span>💰 每次开机 CU 消耗账单（当前 & 过往）</span>
+          <span class="badge" id="ledgerTotalBadge">累计 0.00 CU</span>
+        </summary>
+        <div id="ledgerList" style="font-size:12px;color:var(--muted);">暂无开机消耗记录</div>
       </details>
     </div>
 
@@ -670,13 +784,50 @@ async function refreshAll(force=false) {
       document.getElementById('autoStopLabel').textContent = '⏱ 正在渲染/忙碌中（自动关机暂停，绝不误关）';
     }
 
-    // CU card
+    // CU card + Current/Historical Session Cost Ledger
+    const ledger = d.ledger || { active: null, history: [], total_cu: 0, total_usd: 0 };
     document.getElementById('cuBalance').textContent = u.balance != null ? `${u.balance.toFixed(2)} CU` : '--';
     document.getElementById('burnRate').textContent = `${(u.burn_rate || 0).toFixed(2)} CU/hr`;
     document.getElementById('cuRunway').textContent = u.runway_hours != null
       ? `按当前速率约可用 ${u.runway_hours} 小时`
       : '当前零消耗（未计费）';
+    if (ledger.active) {
+      const a = ledger.active;
+      document.getElementById('cuSessionCost').textContent =
+        `本次开机已耗：${Number(a.spent_cu||0).toFixed(2)} CU (≈$${Number(a.est_usd||0).toFixed(2)}) · ${a.duration_min} 分钟`;
+    } else {
+      document.getElementById('cuSessionCost').textContent =
+        `历史累计消耗：${Number(ledger.total_cu||0).toFixed(2)} CU (≈$${Number(ledger.total_usd||0).toFixed(2)})`;
+    }
     setBar('cuBar', u.balance != null ? Math.min(100, u.balance / 200 * 100) : 0);
+
+    // Ledger Drawer
+    document.getElementById('ledgerTotalBadge').textContent =
+      `累计 ${Number(ledger.total_cu||0).toFixed(2)} CU (≈$${Number(ledger.total_usd||0).toFixed(2)})`;
+    const ll = document.getElementById('ledgerList');
+    const rows = [];
+    if (ledger.active) {
+      const a = ledger.active;
+      rows.push(`
+        <div class="step-item in_progress" style="margin-bottom:8px;">
+          <div>
+            <div class="step-name">🟢 进行中 · ${a.session} (${a.hardware})</div>
+            <div class="step-detail">${a.started_at} 起 · ${a.start_balance} → ${a.current_balance} CU · ${a.duration_min} 分钟</div>
+          </div>
+          <span class="badge">${Number(a.spent_cu||0).toFixed(2)} CU (≈$${Number(a.est_usd||0).toFixed(2)})</span>
+        </div>`);
+    }
+    for (const h of (ledger.history || [])) {
+      rows.push(`
+        <div class="step-item" style="margin-bottom:8px;">
+          <div>
+            <div class="step-name">${h.session} · ${h.hardware}</div>
+            <div class="step-detail">${h.started_at} → ${h.ended_at || ''} (${h.duration_min} 分钟) · ${h.start_balance} → ${h.end_balance} CU</div>
+          </div>
+          <span class="badge">${Number(h.spent_cu||0).toFixed(2)} CU (≈$${Number(h.est_usd||0).toFixed(2)})</span>
+        </div>`);
+    }
+    ll.innerHTML = rows.length ? rows.join('') : '<div style="padding:6px 2px;color:var(--muted);">暂无开机消耗记录</div>';
 
     // Sessions
     document.getElementById('sessionCount').textContent = `${d.control.sessions.length} 台运行中`;
@@ -876,6 +1027,18 @@ async function stopAll() {
   refreshAll(true);
 }
 
+async function shutdownDashboard() {
+  if (!confirm('确定退出本地 Dashboard 并释放 8765 端口？（注：仅关闭本机网页服务，不会自动关停云端 Colab 主机）')) return;
+  try { await fetch('/api/shutdown-dashboard', { method: 'POST' }); } catch (e) {}
+  document.body.innerHTML = `
+    <div style="min-height:100vh;display:grid;place-items:center;text-align:center;padding:24px;">
+      <div class="glass" style="max-width:440px;">
+        <h2 style="font-size:18px;margin-bottom:10px;">✓ 本地 Dashboard 已安全退出</h2>
+        <p style="font-size:13px;color:var(--muted);line-height:1.6;">本地 8765 端口已释放，你可以直接关闭这个浏览器标签页。<br/>下次需要时，在任意 Agent 对话里说「打开 Colab Dashboard」即可再次启动。</p>
+      </div>
+    </div>`;
+}
+
 refreshAll(true);
 setInterval(() => refreshAll(false), 5000);
 </script>
@@ -938,12 +1101,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if ag_enabled and control["online"] and ag_idle_since is not None:
                 remaining = max(0.0, ag_timeout - (time.time() - ag_idle_since))
 
+            ledger = update_cu_ledger(control)
             self._send_json(
                 {
                     "control": control,
                     "telemetry": tele,
                     "pipeline": pipe,
                     "history": get_pipeline_history(),
+                    "ledger": ledger,
                     "videos": list_local_videos(),
                     "env": get_env_health(),
                     "auto_stop": {
@@ -1032,6 +1197,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 _AUTO_STOP_STATE["enabled"] = enabled
                 _AUTO_STOP_STATE["idle_since"] = None
             self._send_json({"ok": True, "enabled": enabled})
+            return
+
+        if path == "/api/shutdown-dashboard":
+            self._send_json({"ok": True})
+            def _bye() -> None:
+                time.sleep(0.3)
+                os._exit(0)
+            threading.Thread(target=_bye, daemon=True).start()
             return
 
         if path == "/api/pipeline/archive":
