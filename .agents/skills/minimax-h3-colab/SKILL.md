@@ -14,17 +14,19 @@ This skill orchestrates headless **MiniMax H3** video generation on **Google Col
 
 > **Command resolution**: Prefer the global `h3-colab` command (or `~/.local/bin/h3-colab`, installed automatically by `./install.sh`) so this skill works from **any workspace or new conversation**.
 
-## Supported Colab GPU Codes & Beginner Selection Guide
+## Supported Colab GPU Codes & Beginner Ladder (Low → High)
 
-When the user asks to start a GPU or does not know which GPU to pick, use these exact `--gpu` codes (case-insensitive in `google-colab-cli`):
+When the user asks to start a GPU or does not know which GPU to pick, use these exact `--gpu` codes (ordered strictly from **lowest tier to highest tier**):
 
-| `--gpu` Code | Hardware & VRAM | Typical Cost | Best For (MiniMax H3) | Beginner Recommendation |
-| :--- | :--- | :--- | :--- | :--- |
-| `T4` | NVIDIA T4 (16 GB) | Lowest (~1.5–2 CU/hr) | Lightweight scripts / small models; **too small for MiniMax H3** (high OOM risk) | Do NOT use for H3 video |
-| `L4` | NVIDIA L4 (24 GB) | Low (~1.8–2.5 CU/hr) | **480p (`832x480`) T2V / I2V / single-ref R2V** with FP8/INT8 + Turbo LoRA + `--lowvram` | **Default best choice for beginners & trial clips** |
-| `A100` | NVIDIA A100 (40/80 GB) | Medium (~6–13 CU/hr) | **720p / 768p HD output**, multi-reference R2V, faster sampling | Use when upgrading a confirmed prompt to HD |
-| `G4` | NVIDIA G4 / RTX PRO 6000 (96 GB, Pro+/Ultra) | High | High-res H3 / full weights / long clips | Advanced users with Pro+/Ultra quota |
-| `H100` | NVIDIA H100 (80 GB) | Highest (~13–15+ CU/hr) | Fastest 720p/1080p batch rendering | Only when speed matters more than CU |
+| Tier (Low→High) | `--gpu` Code | Hardware & VRAM | Typical Burn Rate | MiniMax H3 Export Time & CU Estimate | Beginner Recommendation |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| **Lv.1 Lowest** | `T4` | NVIDIA T4 (16 GB) | ~1.1–1.3 CU/hr | ❌ Insufficient VRAM for H3 (frequent OOM) | Do NOT use for H3 |
+| **Lv.2 Budget Best** | `L4` | NVIDIA L4 (24 GB) | ~1.5–2.5 CU/hr | ✅ **480p (`832x480`)**: ~6.5 min per 7.5s clip; ~1.27 CU for 15s full pipeline (incl. setup) | **Default best choice for beginners & drafts** |
+| **Lv.3 HD Pro** | `A100` | NVIDIA A100 (40/80 GB) | ~5.3–10.6 CU/hr | ✅ **Native 768p (`1344x768`)** + multi-ref R2V: ~3–6 min per 5–10s clip (~0.5–1.0 CU) | Upgrade here once prompt is finalized |
+| **Lv.4 High-VRAM** | `G4` | RTX PRO 6000 (96 GB, Pro+/Ultra) | ~8.9 CU/hr | ✅ **768p–1080p / full weights**: ~2–4 min per 5–10s clip (~0.4–0.8 CU) | Best HD value when Pro+/Ultra is available |
+| **Lv.5 Flagship** | `H100` | NVIDIA H100 (80 GB, Pro+/Ultra) | ~18.0 CU/hr | ✅ Fastest **768p**: ~1.5–3 min per clip (~0.6–1.2 CU), high idle burn | Only when speed > cost |
+
+*(Note: MiniMax H3 native HD resolution is **768p / 1344x768**, not 720p.)*
 
 **Beginner guidance rule**: If a new user doesn't specify a GPU, default to `--gpu L4` at `832x480` (`81`–`181` frames), explain in one sentence why L4 was chosen (best CU cost-efficiency), and remind them that shutting down clears `/content` weights (so batching 3–6 clips per boot saves setup time).
 

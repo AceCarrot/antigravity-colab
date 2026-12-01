@@ -617,12 +617,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="actions">
       <div class="status-pill"><span class="dot" id="statusDot"></span><span id="statusText">检测中...</span></div>
-      <select id="gpuSelect" title="选择要开启或切换的 Colab 显卡型号">
-        <option value="L4" selected>NVIDIA L4 · 24GB (480p 性价比首选)</option>
-        <option value="T4">NVIDIA T4 · 16GB (轻量任务)</option>
-        <option value="A100">NVIDIA A100 · 40/80GB (720p+ 高清)</option>
-        <option value="G4">NVIDIA G4 · Blackwell (Pro+/Ultra)</option>
-        <option value="H100">NVIDIA H100 · 80GB (旗舰极速)</option>
+      <select id="gpuSelect" title="按算力由低到高选择 Colab 显卡型号">
+        <option value="T4">Lv.1 T4 · 16GB (~1.2 CU/h · 不推荐跑 H3)</option>
+        <option value="L4" selected>Lv.2 L4 · 24GB (~2.0 CU/h · 480p 推荐默认)</option>
+        <option value="A100">Lv.3 A100 · 40/80GB (~6–10 CU/h · 768p 高清)</option>
+        <option value="G4">Lv.4 G4 · 96GB (~8.9 CU/h · 高清大显存)</option>
+        <option value="H100">Lv.5 H100 · 80GB (~18 CU/h · 顶配极速)</option>
       </select>
       <button class="btn-primary" onclick="startOrSwitchGpu()">＋ 开机 / 切卡</button>
       <button class="btn-ghost" onclick="probeTelemetry()">⚡ 探测 GPU/RAM</button>
