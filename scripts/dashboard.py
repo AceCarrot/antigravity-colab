@@ -31,6 +31,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = REPO_ROOT / "outputs"
 PIPELINE_STATE_FILE = OUTPUT_DIR / "pipeline_state.json"
+PIPELINE_HISTORY_FILE = OUTPUT_DIR / "pipeline_history.json"
 
 _CACHE_LOCK = threading.Lock()
 _TELEMETRY_CACHE: dict = {"updated_at": 0.0, "data": None}
@@ -207,6 +208,46 @@ print("TELEMETRY_JSON=" + json.dumps(res))
     return {"busy_or_error": (err or out or "Probe unavailable (VM may be busy rendering)").strip()[:200]}
 
 
+def get_pipeline_history() -> list[dict]:
+    if PIPELINE_HISTORY_FILE.exists():
+        try:
+            data = json.loads(PIPELINE_HISTORY_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return data
+        except Exception:
+            pass
+    return []
+
+
+def archive_current_pipeline() -> bool:
+    """Move finished/errored current pipeline into pipeline_history.json and reset active panel."""
+    if not PIPELINE_STATE_FILE.exists():
+        return False
+    try:
+        cur = json.loads(PIPELINE_STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if cur.get("status") not in ("done", "error"):
+        return False
+
+    hist = get_pipeline_history()
+    cur_record = {
+        "id": f"job_{int(time.time())}",
+        "title": cur.get("title", "未命名任务"),
+        "status": cur.get("status", "done"),
+        "finished_at": cur.get("updated_at") or time.strftime("%H:%M:%S"),
+        "archived_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "steps": cur.get("steps", []),
+        "logs": (cur.get("logs") or [])[-25:],
+    }
+    hist.insert(0, cur_record)
+    hist = hist[:30]
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    PIPELINE_HISTORY_FILE.write_text(json.dumps(hist, ensure_ascii=False, indent=2), encoding="utf-8")
+    PIPELINE_STATE_FILE.unlink(missing_ok=True)
+    return True
+
+
 def get_pipeline_state() -> dict:
     if PIPELINE_STATE_FILE.exists():
         try:
@@ -214,15 +255,10 @@ def get_pipeline_state() -> dict:
         except Exception:
             pass
     return {
-        "title": "暂无进行中的视频生成流水线",
+        "title": "当前无进行中的任务",
         "status": "idle",
         "updated_at": "",
-        "steps": [
-            {"id": "boot", "label": "1. 开机与验卡 (L4 / A100)", "status": "pending", "detail": "等待启动"},
-            {"id": "setup", "label": "2. 部署 ComfyUI 与量化权重", "status": "pending", "detail": "等待启动"},
-            {"id": "part1", "label": "3. 生成视频片段", "status": "pending", "detail": "等待启动"},
-            {"id": "merge", "label": "4. 拉回本地 outputs/", "status": "pending", "detail": "等待启动"},
-        ],
+        "steps": [],
         "logs": [],
     }
 
@@ -438,6 +474,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .video-meta { padding: 10px 12px; font-size: 12px; }
   .video-meta .vname { font-weight: 600; word-break: break-all; }
   .video-meta .vsub { color: var(--muted); margin-top: 3px; font-size: 11px; }
+  details.drawer {
+    margin-top: 14px; border-radius: 12px; background: rgba(255,255,255,0.025);
+    border: 1px solid rgba(255,255,255,0.07); padding: 10px 14px;
+  }
+  details.drawer summary {
+    cursor: pointer; list-style: none; font-size: 12.5px; font-weight: 600; color: var(--muted);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  details.drawer summary::-webkit-details-marker { display: none; }
+  details.drawer[open] summary { color: var(--text); margin-bottom: 10px; }
+  .hist-item {
+    border-radius: 10px; background: rgba(0,0,0,0.28); border: 1px solid rgba(255,255,255,0.06);
+    padding: 9px 12px; margin-bottom: 8px;
+  }
+  .hist-item summary { font-size: 12.5px; color: var(--text); }
   .toast {
     position: fixed; bottom: 20px; right: 20px; padding: 11px 16px; border-radius: 12px;
     background: rgba(15,23,42,0.95); border: 1px solid rgba(56,189,248,0.45);
@@ -521,11 +572,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="grid-2">
     <div class="glass">
       <div class="section-title">
-        <span id="pipeTitle">任务流水线进度</span>
-        <span class="badge" id="pipeUpdated">--</span>
+        <span id="pipeTitle">当前无进行中的任务</span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button class="btn-ghost" id="btnArchivePipe" style="display:none;padding:4px 10px;font-size:11.5px;" onclick="archivePipeline()">✓ 归档收起</button>
+          <span class="badge" id="pipeUpdated">--</span>
+        </div>
       </div>
       <div class="steps" id="stepsList"></div>
-      <div class="log-box" id="logBox">等待流水线日志...</div>
+      <div class="log-box" id="logBox" style="display:none;"></div>
+      <details class="drawer" id="historyDrawer">
+        <summary>
+          <span>📁 历史任务抽屉（点击展开查看过往记录）</span>
+          <span class="badge" id="historyCount">0 条</span>
+        </summary>
+        <div id="historyList" style="font-size:12px;color:var(--muted);">暂无历史任务</div>
+      </details>
     </div>
 
     <div class="glass">
@@ -545,6 +606,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <script>
 let _autoStopEnabled = true;
 let _lastVideoSig = '';
+let _lastHistorySig = '';
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -633,26 +695,63 @@ async function refreshAll(force=false) {
       `).join('');
     }
 
-    // Pipeline
+    // Pipeline (clean idle state; show archive button when finished)
     const pipe = d.pipeline;
-    document.getElementById('pipeTitle').textContent = pipe.title || '任务流水线进度';
-    document.getElementById('pipeUpdated').textContent = pipe.updated_at || d.control.checked_at;
+    const isIdle = !pipe || pipe.status === 'idle' || !(pipe.steps && pipe.steps.length);
+    document.getElementById('pipeTitle').textContent = isIdle ? '当前无进行中的任务' : (pipe.title || '任务流水线进度');
+    document.getElementById('pipeUpdated').textContent = isIdle ? '待命中' : (pipe.updated_at || d.control.checked_at);
+    document.getElementById('btnArchivePipe').style.display = (pipe && (pipe.status === 'done' || pipe.status === 'error')) ? 'inline-flex' : 'none';
+
     const iconMap = { done: '✓', in_progress: '●', error: '!', pending: '·' };
-    document.getElementById('stepsList').innerHTML = (pipe.steps || []).map(st => `
-      <div class="step-item ${st.status}">
-        <div class="step-left">
-          <div class="step-icon">${iconMap[st.status] || '·'}</div>
-          <div>
-            <div class="step-name">${st.label}</div>
-            <div class="step-detail">${st.detail || ''}</div>
+    if (isIdle) {
+      document.getElementById('stepsList').innerHTML = `
+        <div style="padding:18px 14px;border-radius:12px;background:rgba(255,255,255,0.025);border:1px dashed rgba(255,255,255,0.1);color:var(--muted);font-size:13px;line-height:1.6;">
+          ✨ 当前面板已清空待命。<br/>你可以直接在 <b>Antigravity / Claude Code / Codex</b> 下发新视频指令，或先在右上角选卡开机；所有过往任务已收纳在下方抽屉中。
+        </div>`;
+      document.getElementById('logBox').style.display = 'none';
+    } else {
+      document.getElementById('stepsList').innerHTML = (pipe.steps || []).map(st => `
+        <div class="step-item ${st.status}">
+          <div class="step-left">
+            <div class="step-icon">${iconMap[st.status] || '·'}</div>
+            <div>
+              <div class="step-name">${st.label}</div>
+              <div class="step-detail">${st.detail || ''}</div>
+            </div>
           </div>
+          <span class="badge">${st.status}</span>
         </div>
-        <span class="badge">${st.status}</span>
-      </div>
-    `).join('');
-    document.getElementById('logBox').textContent = (pipe.logs && pipe.logs.length)
-      ? pipe.logs.slice(-30).join('\n')
-      : '暂无任务日志。开始生成后这里会实时滚动显示每一步细节。';
+      `).join('');
+      const logBox = document.getElementById('logBox');
+      logBox.style.display = 'block';
+      logBox.textContent = (pipe.logs && pipe.logs.length)
+        ? pipe.logs.slice(-30).join('\n')
+        : '等待任务日志...';
+    }
+
+    // History Drawer (diff-rendered so open state never collapses on poll)
+    const hist = d.history || [];
+    document.getElementById('historyCount').textContent = `${hist.length} 条`;
+    const histSig = hist.map(h => `${h.id}|${h.archived_at}`).join(';');
+    if (histSig !== _lastHistorySig) {
+      _lastHistorySig = histSig;
+      const hl = document.getElementById('historyList');
+      if (hist.length === 0) {
+        hl.innerHTML = '<div style="padding:6px 2px;color:var(--muted);">暂无已归档的历史任务</div>';
+      } else {
+        hl.innerHTML = hist.map(h => `
+          <details class="hist-item">
+            <summary>
+              <span>${h.status === 'done' ? '✓' : '!'} ${h.title}</span>
+              <span style="font-size:11px;color:var(--muted);">${h.archived_at || h.finished_at || ''}</span>
+            </summary>
+            <div style="margin-top:8px;display:flex;flex-direction:column;gap:5px;">
+              ${(h.steps || []).map(s => `<div style="font-size:11.5px;color:var(--muted);">${iconMap[s.status]||'·'} <b style="color:var(--text);">${s.label}</b> — ${s.detail||''}</div>`).join('')}
+            </div>
+          </details>
+        `).join('');
+      }
+    }
 
     // Videos (only re-render DOM when video list actually changes, so active playback is never interrupted!)
     document.getElementById('videoCount').textContent = `${d.videos.length} 条`;
@@ -755,6 +854,12 @@ async function toggleAutoStop() {
   refreshAll(false);
 }
 
+async function archivePipeline() {
+  await fetch('/api/pipeline/archive', { method: 'POST' });
+  toast('已将当前已完成任务收纳至历史抽屉');
+  refreshAll(false);
+}
+
 async function stopOne(name) {
   if (!confirm(`确定关闭会话 ${name}？（/content 临时盘里的权重会清空，下次开机需重拉 5~7 分钟）`)) return;
   toast(`正在关闭 ${name}...`);
@@ -838,6 +943,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "control": control,
                     "telemetry": tele,
                     "pipeline": pipe,
+                    "history": get_pipeline_history(),
                     "videos": list_local_videos(),
                     "env": get_env_health(),
                     "auto_stop": {
@@ -928,7 +1034,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "enabled": enabled})
             return
 
+        if path == "/api/pipeline/archive":
+            archived = archive_current_pipeline()
+            self._send_json({"ok": True, "archived": archived})
+            return
+
         if path == "/api/start":
+            # Auto-archive finished/errored previous pipeline when starting a fresh VM
+            archive_current_pipeline()
             gpu = qs.get("gpu", ["L4"])[0].upper()
             replace = qs.get("replace", ["1"])[0] == "1"
             if replace:
