@@ -536,8 +536,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .pill-warn { padding: 3px 9px; border-radius: 999px; background: rgba(245,158,11,0.16); color: #fde68a; font-weight: 600; }
 
   .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+  .grid-5 { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
   .grid-2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 16px; }
+  @media (max-width: 1080px) { .grid-5 { grid-template-columns: repeat(2, 1fr); } }
   @media (max-width: 960px) { .grid-4 { grid-template-columns: repeat(2, 1fr); } .grid-2 { grid-template-columns: 1fr; } }
+
+  .tier-card {
+    cursor: pointer; border-radius: 14px; padding: 13px 14px;
+    background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.075);
+    transition: all 0.18s; display: flex; flex-direction: column; gap: 5px;
+  }
+  .tier-card:hover { background: rgba(255,255,255,0.06); transform: translateY(-2px); }
+  .tier-card.selected {
+    border-color: rgba(56,189,248,0.75);
+    background: linear-gradient(155deg, rgba(56,189,248,0.14), rgba(168,85,247,0.1));
+    box-shadow: 0 0 22px rgba(56,189,248,0.18);
+  }
+  .tier-card.not-rec { opacity: 0.72; }
+  .tier-top { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); }
+  .tier-name { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+  .tier-rate { font-size: 11.5px; color: #7dd3fc; font-weight: 600; }
+  .tier-desc { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+  .tier-tag { font-size: 10.5px; padding: 2px 7px; border-radius: 999px; font-weight: 700; }
+  .tier-tag.rec { background: rgba(34,197,94,0.18); color: #86efac; }
+  .tier-tag.warn { background: rgba(239,68,68,0.18); color: #fca5a5; }
+  .tier-tag.hd { background: rgba(168,85,247,0.22); color: #d8b4fe; }
 
   .metric-label { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
   .metric-value { font-size: 25px; font-weight: 700; margin: 10px 0 4px; letter-spacing: -0.02em; }
@@ -640,6 +663,49 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <button class="btn-ghost" style="padding:4px 10px;font-size:11.5px;" id="btnToggleAutoStop" onclick="toggleAutoStop()">切换自动关机</button>
       <button class="btn-ghost" style="padding:4px 10px;font-size:11.5px;" onclick="refreshAll(true)">↻ 立即刷新</button>
       <button class="btn-ghost" style="padding:4px 10px;font-size:11.5px;color:#fca5a5;border-color:rgba(239,68,68,0.35);" onclick="shutdownDashboard()">✕ 退出面板 (释放端口)</button>
+    </div>
+  </div>
+
+  <!-- Row 0.5: Beginner GPU Tier Ladder (Low -> High) -->
+  <div class="glass">
+    <div class="section-title" style="margin-bottom:10px;">
+      <span>🎯 显卡档位天梯图（由低配到高配 · 点击卡片即可选卡）</span>
+      <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;cursor:pointer;">
+        <input type="checkbox" id="chkFallback" checked />
+        缺货 (412) 时自动降级到 L4
+      </label>
+    </div>
+    <div class="grid-5" id="gpuTierGrid">
+      <div class="tier-card not-rec" data-gpu="T4" onclick="selectGpuTier('T4')">
+        <div class="tier-top"><span>Lv.1 最低配</span><span class="tier-tag warn">不推荐 H3</span></div>
+        <div class="tier-name">T4 · 16GB</div>
+        <div class="tier-rate">~1.2 CU/小时 (≈$0.12)</div>
+        <div class="tier-desc">显存不足，跑 MiniMax H3 极易爆显存；仅适合轻量脚本。</div>
+      </div>
+      <div class="tier-card selected" data-gpu="L4" onclick="selectGpuTier('L4')">
+        <div class="tier-top"><span>Lv.2 性价比首选</span><span class="tier-tag rec">小白默认</span></div>
+        <div class="tier-name">L4 · 24GB</div>
+        <div class="tier-rate">~2.0 CU/小时 (≈$0.20)</div>
+        <div class="tier-desc">480p 稳跑！实测 15s 成片含冷启动仅 ~1.27 CU，最省额度。</div>
+      </div>
+      <div class="tier-card" data-gpu="A100" onclick="selectGpuTier('A100')">
+        <div class="tier-top"><span>Lv.3 中高配</span><span class="tier-tag hd">768p 高清</span></div>
+        <div class="tier-name">A100 · 40/80GB</div>
+        <div class="tier-rate">~6–10 CU/小时 (≈$0.8)</div>
+        <div class="tier-desc">支持原生 768p 与多参考图 R2V，5–10s 约 3–6 分钟 (~0.5–1 CU)。</div>
+      </div>
+      <div class="tier-card" data-gpu="G4" onclick="selectGpuTier('G4')">
+        <div class="tier-top"><span>Lv.4 超大显存</span><span class="tier-tag hd">Pro+/Ultra</span></div>
+        <div class="tier-name">G4 · 96GB</div>
+        <div class="tier-rate">~8.9 CU/小时 (≈$0.89)</div>
+        <div class="tier-desc">Blackwell 96GB 绝不爆显存，768p 约 2–4 分钟，高清性价比高。</div>
+      </div>
+      <div class="tier-card" data-gpu="H100" onclick="selectGpuTier('H100')">
+        <div class="tier-top"><span>Lv.5 顶配旗舰</span><span class="tier-tag warn">高消耗</span></div>
+        <div class="tier-name">H100 · 80GB</div>
+        <div class="tier-rate">~18 CU/小时 (≈$1.80)</div>
+        <div class="tier-desc">出片最快 (1.5–3 分钟/条)，但最烧 CU，用完务必立刻关机。</div>
+      </div>
     </div>
   </div>
 
@@ -988,13 +1054,35 @@ async function probeTelemetry() {
   toast(d.gpu ? `探测成功：${d.gpu.name}` : (d.offline ? '当前未开机' : '已使用最近遥测快照'));
 }
 
+function selectGpuTier(gpu) {
+  document.getElementById('gpuSelect').value = gpu;
+  document.querySelectorAll('.tier-card').forEach(el => {
+    el.classList.toggle('selected', el.dataset.gpu === gpu);
+  });
+  toast(`已选中 ${gpu}（点击顶部「＋ 开机 / 切卡」即可启动）`);
+}
+
+document.addEventListener('change', (e) => {
+  if (e.target && e.target.id === 'gpuSelect') {
+    const gpu = e.target.value;
+    document.querySelectorAll('.tier-card').forEach(el => {
+      el.classList.toggle('selected', el.dataset.gpu === gpu);
+    });
+  }
+});
+
 async function startOrSwitchGpu() {
   const gpu = document.getElementById('gpuSelect').value;
+  const fallback = document.getElementById('chkFallback') && document.getElementById('chkFallback').checked ? '1' : '0';
   if (!confirm(`确定启动 / 切换到 Colab ${gpu} 实例？（若已有旧机器运行，将先自动关闭旧机防止双倍扣费）`)) return;
   toast(`正在申请 Colab ${gpu} 主机（约 30~90 秒）...`);
-  const r = await fetch('/api/start?gpu=' + encodeURIComponent(gpu) + '&replace=1', { method: 'POST' });
+  const r = await fetch(`/api/start?gpu=${encodeURIComponent(gpu)}&replace=1&fallback=${fallback}`, { method: 'POST' });
   const d = await r.json();
-  toast(d.ok ? `开机成功：${d.session} (${gpu})` : `开机失败：${d.error}`);
+  if (d.ok) {
+    toast(d.fallback_used ? `原卡缺货，已自动降级并开启 ${d.gpu}：${d.session}` : `开机成功：${d.session} (${d.gpu})`);
+  } else {
+    alert(`开机未成功：${d.friendly_error || d.error}`);
+  }
   refreshAll(true);
 }
 
@@ -1217,17 +1305,63 @@ class DashboardHandler(BaseHTTPRequestHandler):
             archive_current_pipeline()
             gpu = qs.get("gpu", ["L4"])[0].upper()
             replace = qs.get("replace", ["1"])[0] == "1"
+            fallback = qs.get("fallback", ["1"])[0] == "1"
             if replace:
                 control = get_control_plane(force=True)
                 for s in control["sessions"]:
                     if s["name"] != "?":
                         run_colab(["stop", "-s", s["name"]], timeout=30)
-            sname = f"h3-{gpu.lower()}-{time.strftime('%H%M%S')}"
-            rc, out, err = run_colab(["new", "-s", sname, "--gpu", gpu], timeout=120)
+
+            def _try_alloc(target_gpu: str) -> tuple[bool, str, str]:
+                sname = f"h3-{target_gpu.lower()}-{time.strftime('%H%M%S')}"
+                rc, out, err = run_colab(["new", "-s", sname, "--gpu", target_gpu], timeout=120)
+                return rc == 0, sname, (err or out).strip()
+
+            ok, sname, msg = _try_alloc(gpu)
+            used_gpu = gpu
+            fallback_used = False
+            friendly = ""
+
+            if not ok:
+                low = msg.lower()
+                if ("precondition failed" in low or "412" in low or "capacity" in low) and fallback and gpu != "L4":
+                    ok2, sname2, msg2 = _try_alloc("L4")
+                    if ok2:
+                        ok, sname, used_gpu, fallback_used = True, sname2, "L4", True
+                    else:
+                        msg = f"{gpu} 缺货且自动降级 L4 也失败：{msg2}"
+                if not ok:
+                    if "429" in low or "too many requests" in low:
+                        friendly = "触发 Google 限流 (HTTP 429)：请等待 15 分钟冷静期后再试，切勿连续狂点。"
+                    elif "rejected accelerator" in low or "400" in low or "entitlement" in low:
+                        friendly = f"当前账号套餐无权使用 {gpu} (HTTP 400)：请改选 Lv.2 L4 或升级 Colab 订阅。"
+                    elif "precondition failed" in low or "412" in low or "capacity" in low:
+                        friendly = f"{gpu} 当前机房缺货或活跃会话数已满 (HTTP 412)：请核查是否有未关机器，或改选 L4 / 稍后重试。"
+                    elif "timed out" in low:
+                        # Double-check server sessions to avoid duplicate billing on slow allocation
+                        check = get_control_plane(force=True)
+                        if check["sessions"]:
+                            ok = True
+                            sname = check["sessions"][0]["name"]
+                            used_gpu = check["sessions"][0]["hardware"]
+                        else:
+                            friendly = "分配超时 (120s)：已自动核账确认未开出双机，请稍后重试。"
+                    else:
+                        friendly = msg
+
             get_control_plane(force=True)
             with _CACHE_LOCK:
                 _AUTO_STOP_STATE["idle_since"] = None
-            self._send_json({"ok": rc == 0, "session": sname, "error": (err or out).strip()})
+            self._send_json(
+                {
+                    "ok": ok,
+                    "session": sname,
+                    "gpu": used_gpu,
+                    "fallback_used": fallback_used,
+                    "error": msg,
+                    "friendly_error": friendly,
+                }
+            )
             return
 
         if path == "/api/stop":
