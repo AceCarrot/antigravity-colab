@@ -14,6 +14,20 @@ This skill orchestrates headless **MiniMax H3** video generation on **Google Col
 
 > **Command resolution**: Prefer the global `h3-colab` command (or `~/.local/bin/h3-colab`, installed automatically by `./install.sh`) so this skill works from **any workspace or new conversation**.
 
+## Supported Colab GPU Codes & Beginner Selection Guide
+
+When the user asks to start a GPU or does not know which GPU to pick, use these exact `--gpu` codes (case-insensitive in `google-colab-cli`):
+
+| `--gpu` Code | Hardware & VRAM | Typical Cost | Best For (MiniMax H3) | Beginner Recommendation |
+| :--- | :--- | :--- | :--- | :--- |
+| `T4` | NVIDIA T4 (16 GB) | Lowest (~1.5–2 CU/hr) | Lightweight scripts / small models; **too small for MiniMax H3** (high OOM risk) | Do NOT use for H3 video |
+| `L4` | NVIDIA L4 (24 GB) | Low (~1.8–2.5 CU/hr) | **480p (`832x480`) T2V / I2V / single-ref R2V** with FP8/INT8 + Turbo LoRA + `--lowvram` | **Default best choice for beginners & trial clips** |
+| `A100` | NVIDIA A100 (40/80 GB) | Medium (~6–13 CU/hr) | **720p / 768p HD output**, multi-reference R2V, faster sampling | Use when upgrading a confirmed prompt to HD |
+| `G4` | NVIDIA G4 / RTX PRO 6000 (96 GB, Pro+/Ultra) | High | High-res H3 / full weights / long clips | Advanced users with Pro+/Ultra quota |
+| `H100` | NVIDIA H100 (80 GB) | Highest (~13–15+ CU/hr) | Fastest 720p/1080p batch rendering | Only when speed matters more than CU |
+
+**Beginner guidance rule**: If a new user doesn't specify a GPU, default to `--gpu L4` at `832x480` (`81`–`181` frames), explain in one sentence why L4 was chosen (best CU cost-efficiency), and remind them that shutting down clears `/content` weights (so batching 3–6 clips per boot saves setup time).
+
 ## Hard Safety Rules (NEVER VIOLATE)
 
 1. **Always verify GPU before downloading weights**: Never download 20GB+ weights on a downgraded CPU or wrong GPU. `runner.py` enforces this automatically via `nvidia-smi`.
