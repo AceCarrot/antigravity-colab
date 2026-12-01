@@ -544,6 +544,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <script>
 let _autoStopEnabled = true;
+let _lastVideoSig = '';
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -653,21 +654,25 @@ async function refreshAll(force=false) {
       ? pipe.logs.slice(-30).join('\n')
       : '暂无任务日志。开始生成后这里会实时滚动显示每一步细节。';
 
-    // Videos
+    // Videos (only re-render DOM when video list actually changes, so active playback is never interrupted!)
     document.getElementById('videoCount').textContent = `${d.videos.length} 条`;
-    const vg = document.getElementById('videoGrid');
-    if (d.videos.length === 0) {
-      vg.innerHTML = '<div style="color:var(--muted);font-size:12px;">outputs/ 目录暂无视频，出片完成后会自动出现在这里并可直接播放。</div>';
-    } else {
-      vg.innerHTML = d.videos.map(v => `
-        <div class="video-card">
-          <video controls preload="metadata" src="${v.url}"></video>
-          <div class="video-meta">
-            <div class="vname">${v.name}</div>
-            <div class="vsub">${v.size_mb} MB · ${v.mtime}</div>
+    const videoSig = d.videos.map(v => `${v.name}|${v.size_mb}|${v.mtime}`).join(';');
+    if (videoSig !== _lastVideoSig) {
+      _lastVideoSig = videoSig;
+      const vg = document.getElementById('videoGrid');
+      if (d.videos.length === 0) {
+        vg.innerHTML = '<div style="color:var(--muted);font-size:12px;">outputs/ 目录暂无视频，出片完成后会自动出现在这里并可直接播放。</div>';
+      } else {
+        vg.innerHTML = d.videos.map(v => `
+          <div class="video-card">
+            <video controls playsinline preload="metadata" src="${v.url}"></video>
+            <div class="video-meta">
+              <div class="vname">${v.name}</div>
+              <div class="vsub">${v.size_mb} MB · ${v.mtime}</div>
+            </div>
           </div>
-        </div>
-      `).join('');
+        `).join('');
+      }
     }
 
     renderTelemetry(d.telemetry);
@@ -852,12 +857,43 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
             ctype, _ = mimetypes.guess_type(str(fpath))
+            file_size = fpath.stat().st_size
+            range_header = self.headers.get("Range")
+            if range_header and range_header.startswith("bytes="):
+                spec = range_header.removeprefix("bytes=").split(",")[0].strip()
+                start_s, end_s = spec.split("-", 1)
+                start = int(start_s) if start_s else 0
+                end = int(end_s) if end_s else file_size - 1
+                end = min(end, file_size - 1)
+                if start > end or start >= file_size:
+                    self.send_error(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    return
+                length = end - start + 1
+                with open(fpath, "rb") as f:
+                    f.seek(start)
+                    chunk = f.read(length)
+                self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                self.send_header("Content-Type", ctype or "video/mp4")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                self.send_header("Content-Length", str(length))
+                self.end_headers()
+                try:
+                    self.wfile.write(chunk)
+                except BrokenPipeError:
+                    pass
+                return
+
             data = fpath.read_bytes()
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", ctype or "video/mp4")
-            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(file_size))
             self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.wfile.write(data)
+            except BrokenPipeError:
+                pass
             return
 
         self.send_error(HTTPStatus.NOT_FOUND)
