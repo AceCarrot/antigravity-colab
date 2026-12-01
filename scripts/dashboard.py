@@ -1,0 +1,746 @@
+#!/usr/bin/env python3
+"""
+Antigravity Colab Control Center (Local Web Dashboard)
+Inspired by macOS glassmorphism / Colab-Tools aesthetics.
+Zero third-party web framework dependencies (Python stdlib only).
+
+Features:
+- Real-time Colab session status, Compute Unit balance, burn rate, and runway estimate
+- Live hardware telemetry (GPU model, GPU utilization, VRAM, CPU, System RAM, Disk)
+- Clear pipeline step tracker & live log viewer (shows exactly what each step is doing)
+- One-click Start GPU (L4 / A100) and Emergency Stop All buttons
+- Built-in MP4 gallery player for local outputs/
+"""
+
+import argparse
+import json
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import urllib.parse
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+OUTPUT_DIR = REPO_ROOT / "outputs"
+PIPELINE_STATE_FILE = OUTPUT_DIR / "pipeline_state.json"
+
+_CACHE_LOCK = threading.Lock()
+_TELEMETRY_CACHE: dict = {"updated_at": 0.0, "data": None}
+_CONTROL_CACHE: dict = {"updated_at": 0.0, "data": None}
+
+
+def find_colab_bin() -> str:
+    found = shutil.which("colab")
+    if found:
+        return found
+    fallback = Path.home() / ".local" / "bin" / "colab"
+    return str(fallback)
+
+
+def run_colab(args: list[str], input_text: str | None = None, timeout: int = 20) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            [find_colab_bin(), *args],
+            input=input_text,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except subprocess.TimeoutExpired:
+        return -1, "", "Command timed out"
+    except Exception as exc:
+        return -1, "", str(exc)
+
+
+def parse_usage(text: str) -> dict:
+    bal = re.search(r"Current balance:\s*([0-9.]+)", text)
+    rate = re.search(r"Usage rate:\s*([0-9.]+)", text)
+    active = re.search(r"Active assignments:\s*(\d+)", text)
+    balance = float(bal.group(1)) if bal else None
+    burn_rate = float(rate.group(1)) if rate else 0.0
+    runway_hours = round(balance / burn_rate, 1) if (balance is not None and burn_rate > 0) else None
+    return {
+        "balance": balance,
+        "burn_rate": burn_rate,
+        "active_assignments": int(active.group(1)) if active else 0,
+        "runway_hours": runway_hours,
+        "raw": text.strip(),
+    }
+
+
+def parse_sessions(text: str) -> list[dict]:
+    sessions = []
+    for line in text.splitlines():
+        m = re.match(
+            r"^\s*\[([^\]]+)\]\s+(\S+)\s*\|\s*Hardware:\s*([^|]+)\|\s*Shape:\s*([^|]+)\|\s*Variant:\s*(\S+)",
+            line,
+        )
+        if m:
+            sessions.append(
+                {
+                    "name": m.group(1).strip(),
+                    "endpoint": m.group(2).strip(),
+                    "hardware": m.group(3).strip(),
+                    "shape": m.group(4).strip(),
+                    "variant": m.group(5).strip(),
+                }
+            )
+    return sessions
+
+
+def get_control_plane(force: bool = False) -> dict:
+    now = time.time()
+    with _CACHE_LOCK:
+        if not force and _CONTROL_CACHE["data"] and now - _CONTROL_CACHE["updated_at"] < 8:
+            return _CONTROL_CACHE["data"]
+
+    rc_u, out_u, err_u = run_colab(["usage"], timeout=15)
+    rc_s, out_s, err_s = run_colab(["sessions"], timeout=15)
+    data = {
+        "usage": parse_usage(out_u + "\n" + err_u),
+        "sessions": parse_sessions(out_s + "\n" + err_s),
+        "online": False,
+        "checked_at": time.strftime("%H:%M:%S"),
+    }
+    data["online"] = len(data["sessions"]) > 0 or data["usage"]["active_assignments"] > 0
+
+    with _CACHE_LOCK:
+        _CONTROL_CACHE["data"] = data
+        _CONTROL_CACHE["updated_at"] = now
+    return data
+
+
+def probe_hardware_telemetry(session_name: str) -> dict:
+    probe_code = r"""
+import json, os, shutil, subprocess, urllib.request
+res = {"gpu": None, "ram": None, "cpu": None, "disk": None, "comfy": {"alive": False, "queue_running": 0, "queue_pending": 0}}
+try:
+    out = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw", "--format=csv,noheader,nounits"],
+        text=True, timeout=5
+    ).strip().splitlines()[0]
+    parts = [p.strip() for p in out.split(",")]
+    res["gpu"] = {
+        "name": parts[0],
+        "util_pct": float(parts[1]),
+        "vram_used_mb": float(parts[2]),
+        "vram_total_mb": float(parts[3]),
+        "temp_c": float(parts[4]),
+        "power_w": float(parts[5]) if parts[5] not in ("N/A", "[N/A]") else None,
+    }
+except Exception as e:
+    res["gpu_error"] = str(e)
+
+try:
+    meminfo = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, v = line.split(":", 1)
+            meminfo[k.strip()] = int(v.strip().split()[0])
+    total_kb = meminfo.get("MemTotal", 0)
+    avail_kb = meminfo.get("MemAvailable", 0)
+    used_kb = max(0, total_kb - avail_kb)
+    res["ram"] = {
+        "used_gb": round(used_kb / 1024 / 1024, 2),
+        "total_gb": round(total_kb / 1024 / 1024, 2),
+        "pct": round(used_kb / total_kb * 100, 1) if total_kb else 0.0,
+    }
+except Exception:
+    pass
+
+try:
+    load1, _, _ = os.getloadavg()
+    cpus = os.cpu_count() or 1
+    res["cpu"] = {
+        "cores": cpus,
+        "load1": round(load1, 2),
+        "pct": round(min(100.0, load1 / cpus * 100), 1),
+    }
+except Exception:
+    pass
+
+try:
+    du = shutil.disk_usage("/content")
+    res["disk"] = {
+        "used_gb": round(du.used / 1e9, 1),
+        "total_gb": round(du.total / 1e9, 1),
+        "free_gb": round(du.free / 1e9, 1),
+        "pct": round(du.used / du.total * 100, 1) if du.total else 0.0,
+    }
+except Exception:
+    pass
+
+try:
+    q = json.loads(urllib.request.urlopen("http://127.0.0.1:8188/queue", timeout=2).read())
+    res["comfy"] = {
+        "alive": True,
+        "queue_running": len(q.get("queue_running", [])),
+        "queue_pending": len(q.get("queue_pending", [])),
+    }
+except Exception:
+    pass
+
+print("TELEMETRY_JSON=" + json.dumps(res))
+"""
+    rc, out, err = run_colab(["exec", "-s", session_name, "--timeout", "15"], input_text=probe_code, timeout=20)
+    for line in out.splitlines():
+        if line.startswith("TELEMETRY_JSON="):
+            try:
+                return json.loads(line.split("TELEMETRY_JSON=", 1)[1])
+            except Exception:
+                pass
+    return {"busy_or_error": (err or out or "Probe unavailable (VM may be busy rendering)").strip()[:200]}
+
+
+def get_pipeline_state() -> dict:
+    if PIPELINE_STATE_FILE.exists():
+        try:
+            return json.loads(PIPELINE_STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {
+        "title": "暂无进行中的视频生成流水线",
+        "status": "idle",
+        "updated_at": "",
+        "steps": [
+            {"id": "boot", "label": "1. 开机与验卡 (L4)", "status": "pending", "detail": "等待启动"},
+            {"id": "setup", "label": "2. 部署 ComfyUI 与量化权重", "status": "pending", "detail": "等待启动"},
+            {"id": "part1", "label": "3. 生成打戏 Part 1", "status": "pending", "detail": "等待启动"},
+            {"id": "part2", "label": "4. 生成打戏 Part 2 (首帧衔接)", "status": "pending", "detail": "等待启动"},
+            {"id": "merge", "label": "5. 拉回本地并拼接 15s 成片", "status": "pending", "detail": "等待启动"},
+        ],
+        "logs": [],
+    }
+
+
+def list_local_videos() -> list[dict]:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    vids = []
+    for p in sorted(OUTPUT_DIR.glob("*.mp4"), key=lambda x: x.stat().st_mtime, reverse=True):
+        st = p.stat()
+        vids.append(
+            {
+                "name": p.name,
+                "size_mb": round(st.st_size / 1e6, 2),
+                "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
+                "url": "/videos/" + urllib.parse.quote(p.name),
+            }
+        )
+    return vids
+
+
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Antigravity × Colab Control Center</title>
+<style>
+  :root {
+    --bg: #07090f;
+    --card: rgba(18, 22, 34, 0.72);
+    --card-border: rgba(255, 255, 255, 0.08);
+    --text: #f3f6fc;
+    --muted: #8b95ad;
+    --accent: #38bdf8;
+    --accent2: #a855f7;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --red: #ef4444;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", sans-serif;
+    background: radial-gradient(circle at 12% 10%, rgba(56,189,248,0.14), transparent 36%),
+                radial-gradient(circle at 88% 15%, rgba(168,85,247,0.14), transparent 38%),
+                var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    padding: 24px;
+  }
+  .container { max-width: 1220px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+  .glass {
+    background: var(--card);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border: 1px solid var(--card-border);
+    border-radius: 18px;
+    padding: 20px 22px;
+    box-shadow: 0 12px 40px rgba(0,0,0,0.35);
+  }
+  .topbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; }
+  .brand { display: flex; align-items: center; gap: 14px; }
+  .logo {
+    width: 42px; height: 42px; border-radius: 12px;
+    background: linear-gradient(135deg, #38bdf8, #a855f7);
+    display: grid; place-items: center; font-weight: 800; font-size: 18px; color: #fff;
+    box-shadow: 0 0 24px rgba(56,189,248,0.35);
+  }
+  .title h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+  .title p { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .status-pill {
+    display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px;
+    border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.online { background: var(--green); box-shadow: 0 0 10px var(--green); animation: pulse 1.8s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  button {
+    cursor: pointer; border: none; border-radius: 10px; padding: 9px 15px;
+    font-size: 13px; font-weight: 600; color: #fff; transition: all 0.18s;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn-ghost { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.12); }
+  .btn-ghost:hover { background: rgba(255,255,255,0.14); }
+  .btn-primary { background: linear-gradient(135deg, #0ea5e9, #6366f1); }
+  .btn-primary:hover { filter: brightness(1.12); transform: translateY(-1px); }
+  .btn-danger { background: linear-gradient(135deg, #ef4444, #b91c1c); }
+  .btn-danger:hover { filter: brightness(1.12); transform: translateY(-1px); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+
+  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+  .grid-2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; }
+  @media (max-width: 960px) { .grid-4 { grid-template-columns: repeat(2, 1fr); } .grid-2 { grid-template-columns: 1fr; } }
+
+  .metric-label { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+  .metric-value { font-size: 26px; font-weight: 700; margin: 10px 0 4px; letter-spacing: -0.02em; }
+  .metric-sub { font-size: 12px; color: var(--muted); }
+  .bar-track { height: 7px; border-radius: 999px; background: rgba(255,255,255,0.08); overflow: hidden; margin-top: 12px; }
+  .bar-fill { height: 100%; border-radius: 999px; width: 0%; transition: width 0.5s ease; background: linear-gradient(90deg, var(--accent), var(--accent2)); }
+  .bar-fill.warn { background: linear-gradient(90deg, #f59e0b, #ef4444); }
+
+  .section-title { font-size: 14px; font-weight: 700; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; }
+  .badge { font-size: 11px; padding: 3px 9px; border-radius: 999px; background: rgba(56,189,248,0.14); color: var(--accent); font-weight: 600; }
+
+  .steps { display: flex; flex-direction: column; gap: 10px; }
+  .step-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 11px 14px; border-radius: 12px;
+    background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.06);
+  }
+  .step-item.in_progress { border-color: rgba(56,189,248,0.45); background: rgba(56,189,248,0.08); }
+  .step-item.done { border-color: rgba(34,197,94,0.3); }
+  .step-item.error { border-color: rgba(239,68,68,0.45); background: rgba(239,68,68,0.08); }
+  .step-left { display: flex; align-items: center; gap: 10px; }
+  .step-icon { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 700; background: rgba(255,255,255,0.08); }
+  .step-item.done .step-icon { background: rgba(34,197,94,0.2); color: var(--green); }
+  .step-item.in_progress .step-icon { background: rgba(56,189,248,0.22); color: var(--accent); }
+  .step-item.error .step-icon { background: rgba(239,68,68,0.22); color: var(--red); }
+  .step-name { font-size: 13px; font-weight: 600; }
+  .step-detail { font-size: 12px; color: var(--muted); }
+
+  .log-box {
+    margin-top: 14px; background: rgba(0,0,0,0.42); border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 12px; padding: 12px; font-family: "SF Mono", ui-monospace, monospace;
+    font-size: 11.5px; color: #cbd5e1; max-height: 170px; overflow-y: auto; line-height: 1.55;
+    white-space: pre-wrap;
+  }
+
+  .video-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
+  .video-card { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.07); border-radius: 14px; overflow: hidden; }
+  .video-card video { width: 100%; display: block; background: #000; max-height: 180px; }
+  .video-meta { padding: 10px 12px; font-size: 12px; }
+  .video-meta .vname { font-weight: 600; word-break: break-all; }
+  .video-meta .vsub { color: var(--muted); margin-top: 3px; font-size: 11px; }
+  .toast {
+    position: fixed; bottom: 20px; right: 20px; padding: 11px 16px; border-radius: 12px;
+    background: rgba(15,23,42,0.95); border: 1px solid rgba(56,189,248,0.4);
+    font-size: 13px; display: none; z-index: 99; box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <!-- Top Bar -->
+  <div class="glass topbar">
+    <div class="brand">
+      <div class="logo">H3</div>
+      <div class="title">
+        <h1>Antigravity × Colab Control Center</h1>
+        <p id="subtitle">MiniMax H3 云端算力与生成流水线监控</p>
+      </div>
+    </div>
+    <div class="actions">
+      <div class="status-pill"><span class="dot" id="statusDot"></span><span id="statusText">检测中...</span></div>
+      <button class="btn-ghost" onclick="refreshAll(true)">↻ 刷新状态</button>
+      <button class="btn-ghost" onclick="probeTelemetry()">⚡ 探测 GPU/RAM</button>
+      <button class="btn-primary" id="btnStartL4" onclick="startSession('L4')">＋ 开启 L4</button>
+      <button class="btn-danger" id="btnStopAll" onclick="stopAll()">⏻ 一键全关机</button>
+    </div>
+  </div>
+
+  <!-- Row 1: Account & Hardware Telemetry -->
+  <div class="grid-4">
+    <div class="glass">
+      <div class="metric-label"><span>Compute Units 余额</span><span class="badge" id="burnRate">-- CU/hr</span></div>
+      <div class="metric-value" id="cuBalance">--</div>
+      <div class="metric-sub" id="cuRunway">预计可用：--</div>
+      <div class="bar-track"><div class="bar-fill" id="cuBar"></div></div>
+    </div>
+
+    <div class="glass">
+      <div class="metric-label"><span>GPU 与显存 (VRAM)</span><span class="badge" id="gpuTemp">--°C</span></div>
+      <div class="metric-value" id="gpuVram">--</div>
+      <div class="metric-sub" id="gpuModel">未开机或未探测</div>
+      <div class="bar-track"><div class="bar-fill" id="vramBar"></div></div>
+    </div>
+
+    <div class="glass">
+      <div class="metric-label"><span>云端系统内存 (RAM)</span><span class="badge" id="ramPct">--%</span></div>
+      <div class="metric-value" id="ramVal">--</div>
+      <div class="metric-sub" id="comfyStatus">ComfyUI：--</div>
+      <div class="bar-track"><div class="bar-fill" id="ramBar"></div></div>
+    </div>
+
+    <div class="glass">
+      <div class="metric-label"><span>CPU & /content 磁盘</span><span class="badge" id="cpuPct">--%</span></div>
+      <div class="metric-value" id="diskVal">--</div>
+      <div class="metric-sub" id="cpuSub">CPU：--</div>
+      <div class="bar-track"><div class="bar-fill" id="diskBar"></div></div>
+    </div>
+  </div>
+
+  <!-- Row 2: Pipeline Steps + Sessions -->
+  <div class="grid-2">
+    <div class="glass">
+      <div class="section-title">
+        <span id="pipeTitle">任务流水线进度</span>
+        <span class="badge" id="pipeUpdated">--</span>
+      </div>
+      <div class="steps" id="stepsList"></div>
+      <div class="log-box" id="logBox">等待流水线日志...</div>
+    </div>
+
+    <div class="glass">
+      <div class="section-title">
+        <span>活跃 Colab 实例 & 本地成片</span>
+        <span class="badge" id="sessionCount">0 台运行中</span>
+      </div>
+      <div id="sessionsBox" style="margin-bottom:16px;font-size:13px;color:var(--muted);">暂无活跃会话</div>
+      <div class="section-title" style="margin-top:8px;"><span>本地 outputs/ 成片预览</span><span class="badge" id="videoCount">0 条</span></div>
+      <div class="video-grid" id="videoGrid"></div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(window._t);
+  window._t = setTimeout(() => el.style.display = 'none', 3200);
+}
+
+function setBar(id, pct) {
+  const el = document.getElementById(id);
+  const v = Math.max(0, Math.min(100, pct || 0));
+  el.style.width = v + '%';
+  el.classList.toggle('warn', v >= 85);
+}
+
+async function refreshAll(force=false) {
+  try {
+    const r = await fetch('/api/overview' + (force ? '?force=1' : ''));
+    const d = await r.json();
+    const u = d.control.usage;
+    const online = d.control.online;
+
+    document.getElementById('statusDot').className = 'dot' + (online ? ' online' : '');
+    document.getElementById('statusText').textContent = online
+      ? `已开机 (${d.control.sessions.map(s=>s.name + '·' + s.hardware).join(', ') || '1 台活跃'})`
+      : '已关机（零消耗）';
+
+    document.getElementById('cuBalance').textContent = u.balance != null ? `${u.balance.toFixed(2)} CU` : '--';
+    document.getElementById('burnRate').textContent = `${(u.burn_rate || 0).toFixed(2)} CU/hr`;
+    document.getElementById('cuRunway').textContent = u.runway_hours != null
+      ? `按当前速率约可用 ${u.runway_hours} 小时`
+      : '当前零消耗（未计费）';
+    setBar('cuBar', u.balance != null ? Math.min(100, u.balance / 200 * 100) : 0);
+
+    // Sessions
+    document.getElementById('sessionCount').textContent = `${d.control.sessions.length} 台运行中`;
+    const sb = document.getElementById('sessionsBox');
+    if (d.control.sessions.length === 0) {
+      sb.innerHTML = '<div style="padding:10px 12px;border-radius:10px;background:rgba(255,255,255,0.03);">当前没有运行中的 Colab 主机（不会扣减 CU）。</div>';
+    } else {
+      sb.innerHTML = d.control.sessions.map(s => `
+        <div class="step-item done" style="margin-bottom:8px;">
+          <div>
+            <div class="step-name">${s.name} · ${s.hardware}</div>
+            <div class="step-detail">${s.endpoint} · ${s.shape} · ${s.variant}</div>
+          </div>
+          <button class="btn-danger" style="padding:5px 10px;font-size:12px;" onclick="stopOne('${s.name}')">关机</button>
+        </div>
+      `).join('');
+    }
+
+    // Pipeline
+    const pipe = d.pipeline;
+    document.getElementById('pipeTitle').textContent = pipe.title || '任务流水线进度';
+    document.getElementById('pipeUpdated').textContent = pipe.updated_at || d.control.checked_at;
+    const iconMap = { done: '✓', in_progress: '●', error: '!', pending: '·' };
+    document.getElementById('stepsList').innerHTML = (pipe.steps || []).map(st => `
+      <div class="step-item ${st.status}">
+        <div class="step-left">
+          <div class="step-icon">${iconMap[st.status] || '·'}</div>
+          <div>
+            <div class="step-name">${st.label}</div>
+            <div class="step-detail">${st.detail || ''}</div>
+          </div>
+        </div>
+        <span class="badge">${st.status}</span>
+      </div>
+    `).join('');
+    document.getElementById('logBox').textContent = (pipe.logs && pipe.logs.length)
+      ? pipe.logs.slice(-30).join('\n')
+      : '暂无任务日志。开始生成后这里会实时滚动显示每一步细节。';
+
+    // Videos
+    document.getElementById('videoCount').textContent = `${d.videos.length} 条`;
+    const vg = document.getElementById('videoGrid');
+    if (d.videos.length === 0) {
+      vg.innerHTML = '<div style="color:var(--muted);font-size:12px;">outputs/ 目录暂无视频，出片完成后会自动出现在这里并可直接播放。</div>';
+    } else {
+      vg.innerHTML = d.videos.map(v => `
+        <div class="video-card">
+          <video controls preload="metadata" src="${v.url}"></video>
+          <div class="video-meta">
+            <div class="vname">${v.name}</div>
+            <div class="vsub">${v.size_mb} MB · ${v.mtime}</div>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    // Telemetry snapshot if cached
+    if (d.telemetry) renderTelemetry(d.telemetry);
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+function renderTelemetry(t) {
+  if (!t || t.offline) {
+    document.getElementById('gpuVram').textContent = '已关机';
+    document.getElementById('gpuModel').textContent = '开机后点击“探测 GPU/RAM”查看实时占用';
+    document.getElementById('gpuTemp').textContent = '--°C';
+    setBar('vramBar', 0);
+    document.getElementById('ramVal').textContent = '--';
+    document.getElementById('ramPct').textContent = '--%';
+    document.getElementById('comfyStatus').textContent = 'ComfyUI：未运行';
+    setBar('ramBar', 0);
+    document.getElementById('diskVal').textContent = '--';
+    document.getElementById('cpuSub').textContent = 'CPU：--';
+    document.getElementById('cpuPct').textContent = '--%';
+    setBar('diskBar', 0);
+    return;
+  }
+  if (t.busy_or_error) {
+    document.getElementById('gpuModel').textContent = '采样忙碌中（稍后再探测）';
+    return;
+  }
+  if (t.gpu) {
+    const usedG = (t.gpu.vram_used_mb / 1024).toFixed(1);
+    const totG = (t.gpu.vram_total_mb / 1024).toFixed(1);
+    const vpct = t.gpu.vram_total_mb ? (t.gpu.vram_used_mb / t.gpu.vram_total_mb * 100) : 0;
+    document.getElementById('gpuVram').textContent = `${usedG} / ${totG} GB`;
+    document.getElementById('gpuModel').textContent = `${t.gpu.name} · GPU 利用率 ${t.gpu.util_pct.toFixed(0)}%`;
+    document.getElementById('gpuTemp').textContent = `${t.gpu.temp_c.toFixed(0)}°C`;
+    setBar('vramBar', vpct);
+  }
+  if (t.ram) {
+    document.getElementById('ramVal').textContent = `${t.ram.used_gb} / ${t.ram.total_gb} GB`;
+    document.getElementById('ramPct').textContent = `${t.ram.pct}%`;
+    setBar('ramBar', t.ram.pct);
+  }
+  if (t.comfy) {
+    document.getElementById('comfyStatus').textContent = t.comfy.alive
+      ? `ComfyUI：运行中（渲染中 ${t.comfy.queue_running} / 排队 ${t.comfy.queue_pending}）`
+      : 'ComfyUI：未启动';
+  }
+  if (t.disk) {
+    document.getElementById('diskVal').textContent = `剩 ${t.disk.free_gb} GB`;
+    setBar('diskBar', t.disk.pct);
+  }
+  if (t.cpu) {
+    document.getElementById('cpuPct').textContent = `CPU ${t.cpu.pct}%`;
+    document.getElementById('cpuSub').textContent = `${t.cpu.cores} 核 · 1m 负载 ${t.cpu.load1}`;
+  }
+}
+
+async function probeTelemetry() {
+  toast('正在向云端发送轻量探针读取 GPU / RAM / CPU...');
+  const r = await fetch('/api/telemetry', { method: 'POST' });
+  const d = await r.json();
+  renderTelemetry(d);
+  toast(d.gpu ? `探测成功：${d.gpu.name}` : (d.offline ? '当前未开机' : '云端正在忙碌采样中'));
+}
+
+async function startSession(gpu) {
+  toast(`正在申请 Colab ${gpu} 主机（约 30~90 秒）...`);
+  const r = await fetch('/api/start?gpu=' + gpu, { method: 'POST' });
+  const d = await r.json();
+  toast(d.ok ? `开机成功：${d.session}` : `开机失败：${d.error}`);
+  refreshAll(true);
+}
+
+async function stopOne(name) {
+  if (!confirm(`确定关闭会话 ${name}？（/content 临时盘里的权重会清空）`)) return;
+  toast(`正在关闭 ${name}...`);
+  await fetch('/api/stop?session=' + encodeURIComponent(name), { method: 'POST' });
+  toast(`已关闭 ${name}`);
+  refreshAll(true);
+}
+
+async function stopAll() {
+  if (!confirm('确定一键关闭所有 Colab 会话？关机后 /content 临时盘权重会被清空。')) return;
+  toast('正在关闭所有活跃会话...');
+  await fetch('/api/stop?all=1', { method: 'POST' });
+  toast('已执行全关机并核验');
+  refreshAll(true);
+}
+
+refreshAll(true);
+setInterval(() => refreshAll(false), 6000);
+</script>
+</body>
+</html>
+"""
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args) -> None:
+        return
+
+    def _send_json(self, obj: dict, status: int = 200) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/":
+            raw = HTML_PAGE.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if path == "/api/overview":
+            force = qs.get("force", ["0"])[0] == "1"
+            control = get_control_plane(force=force)
+            with _CACHE_LOCK:
+                tele = _TELEMETRY_CACHE["data"] if control["online"] else {"offline": True}
+            self._send_json(
+                {
+                    "control": control,
+                    "telemetry": tele,
+                    "pipeline": get_pipeline_state(),
+                    "videos": list_local_videos(),
+                }
+            )
+            return
+
+        if path.startswith("/videos/"):
+            fname = urllib.parse.unquote(path.removeprefix("/videos/"))
+            fpath = (OUTPUT_DIR / fname).resolve()
+            if not str(fpath).startswith(str(OUTPUT_DIR.resolve())) or not fpath.is_file():
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            ctype, _ = mimetypes.guess_type(str(fpath))
+            data = fpath.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", ctype or "video/mp4")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/api/telemetry":
+            control = get_control_plane(force=True)
+            if not control["sessions"]:
+                self._send_json({"offline": True})
+                return
+            sname = control["sessions"][0]["name"]
+            tele = probe_hardware_telemetry(sname)
+            with _CACHE_LOCK:
+                _TELEMETRY_CACHE["data"] = tele
+                _TELEMETRY_CACHE["updated_at"] = time.time()
+            self._send_json(tele)
+            return
+
+        if path == "/api/start":
+            gpu = qs.get("gpu", ["L4"])[0]
+            sname = f"h3-{gpu.lower()}-{time.strftime('%H%M%S')}"
+            rc, out, err = run_colab(["new", "-s", sname, "--gpu", gpu], timeout=120)
+            self._send_json({"ok": rc == 0, "session": sname, "error": (err or out).strip()})
+            return
+
+        if path == "/api/stop":
+            if qs.get("all", ["0"])[0] == "1":
+                control = get_control_plane(force=True)
+                for s in control["sessions"]:
+                    if s["name"] != "?":
+                        run_colab(["stop", "-s", s["name"]], timeout=30)
+                self._send_json({"ok": True})
+                return
+            sname = qs.get("session", [""])[0]
+            if sname:
+                run_colab(["stop", "-s", sname], timeout=30)
+            self._send_json({"ok": True})
+            return
+
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Antigravity Colab Control Center")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--open", action="store_true")
+    args = parser.parse_args()
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
+    url = f"http://{args.host}:{args.port}/"
+    print(f"[dashboard] Serving {url} (Ctrl-C to stop)", flush=True)
+    if args.open:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

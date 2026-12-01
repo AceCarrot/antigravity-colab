@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# Third-party large skill repo (installed optionally via ./install.sh --with-fight-skill)
+.agents/skills/h3-fight/
+
+# Generated videos, runtime state & temporary workflows
+outputs/*.mp4
+outputs/*.mov
+outputs/*.webm
+outputs/*.json
+outputs/*.txt
+!outputs/.gitkeep
+
+# Secrets & credentials (never commit)
+.env
+.env.*
+*oauth*.json
+*token*.json
+*secret*.json
+*credentials*.json
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.log

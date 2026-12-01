@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "antigravity-colab"
+version = "0.1.0"
+description = "One-click MiniMax H3 video generation & glassmorphism Control Center Dashboard on Google Colab for AI Agents"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "google-colab-cli>=0.8.0",
+]
+
+[project.scripts]
+h3-colab = "scripts.cli_entry:main"
+
+[tool.setuptools]
+packages = ["scripts"]

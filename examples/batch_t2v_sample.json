@@ -1,0 +1,20 @@
+{
+  "gpu": "L4",
+  "width": 832,
+  "height": 480,
+  "frames": 81,
+  "tasks": [
+    {
+      "name": "cyberpunk_rain_t2v",
+      "mode": "t2v",
+      "prompt": "Cinematic wide shot of a neon-lit rainy cyberpunk street in Tokyo at night, reflections on wet asphalt, slow dolly forward, moody atmosphere, ambient rain and distant city hum.",
+      "seed": 42
+    },
+    {
+      "name": "paper_boat_t2v",
+      "mode": "t2v",
+      "prompt": "Close-up of a delicate white origami paper boat drifting slowly along a sunlit forest stream, gentle ripples, golden hour bokeh, soft water sound.",
+      "seed": 1024
+    }
+  ]
+}
