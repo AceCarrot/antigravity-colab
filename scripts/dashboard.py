@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """
-Antigravity Colab Control Center (Local Web Dashboard)
-Inspired by macOS glassmorphism / Colab-Tools aesthetics.
+Antigravity Colab Control Center (Local Web Dashboard v2)
+Glassmorphism control center inspired by macOS / Colab-Tools aesthetics.
 Zero third-party web framework dependencies (Python stdlib only).
 
 Features:
+- Prominent GPU model badge + GPU selector (T4 / L4 / G4 / A100 / H100) with safe switch (stops old VM first)
 - Real-time Colab session status, Compute Unit balance, burn rate, and runway estimate
-- Live hardware telemetry (GPU model, GPU utilization, VRAM, CPU, System RAM, Disk)
-- Clear pipeline step tracker & live log viewer (shows exactly what each step is doing)
-- One-click Start GPU (L4 / A100) and Emergency Stop All buttons
-- Built-in MP4 gallery player for local outputs/
+- Non-blocking live hardware telemetry (GPU util, VRAM, temp, System RAM, CPU, Disk):
+  automatically reads live telemetry pushed by active render pipelines (zero kernel contention!)
+  and supports on-demand probing when idle
+- Idle Auto-Shutdown guard (default 10 min when queue/pipeline is idle; toggleable in UI)
+- Clear pipeline step tracker, live log stream, environment health check & local MP4 player
 """
 
 import argparse
 import json
 import mimetypes
-import os
 import re
 import shutil
 import subprocess
@@ -34,6 +35,12 @@ PIPELINE_STATE_FILE = OUTPUT_DIR / "pipeline_state.json"
 _CACHE_LOCK = threading.Lock()
 _TELEMETRY_CACHE: dict = {"updated_at": 0.0, "data": None}
 _CONTROL_CACHE: dict = {"updated_at": 0.0, "data": None}
+_AUTO_STOP_STATE: dict = {
+    "enabled": True,
+    "timeout_sec": 600,  # 10 minutes idle auto-shutdown
+    "idle_since": None,
+    "last_action": "",
+}
 
 
 def find_colab_bin() -> str:
@@ -102,8 +109,8 @@ def get_control_plane(force: bool = False) -> dict:
         if not force and _CONTROL_CACHE["data"] and now - _CONTROL_CACHE["updated_at"] < 8:
             return _CONTROL_CACHE["data"]
 
-    rc_u, out_u, err_u = run_colab(["usage"], timeout=15)
-    rc_s, out_s, err_s = run_colab(["sessions"], timeout=15)
+    _rc_u, out_u, err_u = run_colab(["usage"], timeout=15)
+    _rc_s, out_s, err_s = run_colab(["sessions"], timeout=15)
     data = {
         "usage": parse_usage(out_u + "\n" + err_u),
         "sessions": parse_sessions(out_s + "\n" + err_s),
@@ -190,7 +197,7 @@ except Exception:
 
 print("TELEMETRY_JSON=" + json.dumps(res))
 """
-    rc, out, err = run_colab(["exec", "-s", session_name, "--timeout", "15"], input_text=probe_code, timeout=20)
+    _rc, out, err = run_colab(["exec", "-s", session_name, "--timeout", "15"], input_text=probe_code, timeout=20)
     for line in out.splitlines():
         if line.startswith("TELEMETRY_JSON="):
             try:
@@ -211,11 +218,10 @@ def get_pipeline_state() -> dict:
         "status": "idle",
         "updated_at": "",
         "steps": [
-            {"id": "boot", "label": "1. 开机与验卡 (L4)", "status": "pending", "detail": "等待启动"},
+            {"id": "boot", "label": "1. 开机与验卡 (L4 / A100)", "status": "pending", "detail": "等待启动"},
             {"id": "setup", "label": "2. 部署 ComfyUI 与量化权重", "status": "pending", "detail": "等待启动"},
-            {"id": "part1", "label": "3. 生成打戏 Part 1", "status": "pending", "detail": "等待启动"},
-            {"id": "part2", "label": "4. 生成打戏 Part 2 (首帧衔接)", "status": "pending", "detail": "等待启动"},
-            {"id": "merge", "label": "5. 拉回本地并拼接 15s 成片", "status": "pending", "detail": "等待启动"},
+            {"id": "part1", "label": "3. 生成视频片段", "status": "pending", "detail": "等待启动"},
+            {"id": "merge", "label": "4. 拉回本地 outputs/", "status": "pending", "detail": "等待启动"},
         ],
         "logs": [],
     }
@@ -237,6 +243,67 @@ def list_local_videos() -> list[dict]:
     return vids
 
 
+def get_env_health() -> dict:
+    colab_path = find_colab_bin()
+    return {
+        "colab_ok": Path(colab_path).exists() or shutil.which("colab") is not None,
+        "ffmpeg_ok": shutil.which("ffmpeg") is not None,
+    }
+
+
+def idle_guard_loop() -> None:
+    """Background guard: shuts down Colab sessions after timeout_sec of confirmed idle time."""
+    while True:
+        time.sleep(10)
+        try:
+            with _CACHE_LOCK:
+                enabled = _AUTO_STOP_STATE["enabled"]
+                timeout_sec = _AUTO_STOP_STATE["timeout_sec"]
+
+            if not enabled:
+                with _CACHE_LOCK:
+                    _AUTO_STOP_STATE["idle_since"] = None
+                continue
+
+            control = get_control_plane(force=False)
+            if not control["online"]:
+                with _CACHE_LOCK:
+                    _AUTO_STOP_STATE["idle_since"] = None
+                continue
+
+            pipe = get_pipeline_state()
+            is_busy = pipe.get("status") == "running"
+            with _CACHE_LOCK:
+                tele = _TELEMETRY_CACHE.get("data") or {}
+            comfy = tele.get("comfy") or {}
+            if comfy.get("queue_running", 0) > 0 or comfy.get("queue_pending", 0) > 0:
+                is_busy = True
+
+            if is_busy:
+                with _CACHE_LOCK:
+                    _AUTO_STOP_STATE["idle_since"] = None
+                continue
+
+            now = time.time()
+            should_stop = False
+            with _CACHE_LOCK:
+                if _AUTO_STOP_STATE["idle_since"] is None:
+                    _AUTO_STOP_STATE["idle_since"] = now
+                elif now - _AUTO_STOP_STATE["idle_since"] >= timeout_sec:
+                    should_stop = True
+
+            if should_stop:
+                for s in control["sessions"]:
+                    if s["name"] != "?":
+                        run_colab(["stop", "-s", s["name"]], timeout=30)
+                get_control_plane(force=True)
+                with _CACHE_LOCK:
+                    _AUTO_STOP_STATE["idle_since"] = None
+                    _AUTO_STOP_STATE["last_action"] = f"闲置超时，已于 {time.strftime('%H:%M:%S')} 自动关机止损"
+        except Exception:
+            pass
+
+
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -245,9 +312,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <title>Antigravity × Colab Control Center</title>
 <style>
   :root {
-    --bg: #07090f;
-    --card: rgba(18, 22, 34, 0.72);
-    --card-border: rgba(255, 255, 255, 0.08);
+    --bg: #06080e;
+    --card: rgba(16, 20, 32, 0.76);
+    --card-border: rgba(255, 255, 255, 0.085);
     --text: #f3f6fc;
     --muted: #8b95ad;
     --accent: #38bdf8;
@@ -259,45 +326,56 @@ HTML_PAGE = r"""<!DOCTYPE html>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", sans-serif;
-    background: radial-gradient(circle at 12% 10%, rgba(56,189,248,0.14), transparent 36%),
-                radial-gradient(circle at 88% 15%, rgba(168,85,247,0.14), transparent 38%),
+    background: radial-gradient(circle at 10% 8%, rgba(56,189,248,0.16), transparent 36%),
+                radial-gradient(circle at 90% 12%, rgba(168,85,247,0.16), transparent 38%),
                 var(--bg);
     color: var(--text);
     min-height: 100vh;
-    padding: 24px;
+    padding: 22px;
   }
-  .container { max-width: 1220px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+  .container { max-width: 1260px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
   .glass {
     background: var(--card);
-    backdrop-filter: blur(20px);
-    -webkit-backdrop-filter: blur(20px);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
     border: 1px solid var(--card-border);
     border-radius: 18px;
     padding: 20px 22px;
-    box-shadow: 0 12px 40px rgba(0,0,0,0.35);
+    box-shadow: 0 12px 42px rgba(0,0,0,0.38);
   }
-  .topbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; }
+  .topbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px; }
   .brand { display: flex; align-items: center; gap: 14px; }
   .logo {
-    width: 42px; height: 42px; border-radius: 12px;
+    width: 44px; height: 44px; border-radius: 13px;
     background: linear-gradient(135deg, #38bdf8, #a855f7);
     display: grid; place-items: center; font-weight: 800; font-size: 18px; color: #fff;
-    box-shadow: 0 0 24px rgba(56,189,248,0.35);
+    box-shadow: 0 0 26px rgba(56,189,248,0.38);
   }
-  .title h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
-  .title p { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .title h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; }
+  .title p { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .gpu-hero-badge {
+    font-size: 11.5px; font-weight: 700; padding: 3px 10px; border-radius: 999px;
+    background: linear-gradient(135deg, rgba(56,189,248,0.22), rgba(168,85,247,0.22));
+    border: 1px solid rgba(56,189,248,0.4); color: #e0f2fe;
+  }
   .status-pill {
-    display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px;
+    display: inline-flex; align-items: center; gap: 8px; padding: 6px 13px;
     border-radius: 999px; font-size: 12px; font-weight: 600;
     background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1);
   }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
   .dot.online { background: var(--green); box-shadow: 0 0 10px var(--green); animation: pulse 1.8s infinite; }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
-  .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+
+  .actions { display: flex; gap: 9px; flex-wrap: wrap; align-items: center; }
+  select {
+    background: rgba(255,255,255,0.08); color: var(--text); border: 1px solid rgba(255,255,255,0.16);
+    border-radius: 10px; padding: 8px 12px; font-size: 12.5px; font-weight: 600; outline: none; cursor: pointer;
+  }
+  select option { background: #111827; color: #f8fafc; }
   button {
-    cursor: pointer; border: none; border-radius: 10px; padding: 9px 15px;
-    font-size: 13px; font-weight: 600; color: #fff; transition: all 0.18s;
+    cursor: pointer; border: none; border-radius: 10px; padding: 8.5px 14px;
+    font-size: 12.5px; font-weight: 600; color: #fff; transition: all 0.18s;
     display: inline-flex; align-items: center; gap: 6px;
   }
   .btn-ghost { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.12); }
@@ -306,14 +384,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .btn-primary:hover { filter: brightness(1.12); transform: translateY(-1px); }
   .btn-danger { background: linear-gradient(135deg, #ef4444, #b91c1c); }
   .btn-danger:hover { filter: brightness(1.12); transform: translateY(-1px); }
-  button:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+
+  .subbar {
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
+    padding: 11px 18px; border-radius: 14px; font-size: 12px;
+    background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.06);
+  }
+  .env-pills { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .pill-ok { padding: 3px 9px; border-radius: 999px; background: rgba(34,197,94,0.14); color: #86efac; font-weight: 600; }
+  .pill-warn { padding: 3px 9px; border-radius: 999px; background: rgba(245,158,11,0.16); color: #fde68a; font-weight: 600; }
 
   .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
-  .grid-2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; }
+  .grid-2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 16px; }
   @media (max-width: 960px) { .grid-4 { grid-template-columns: repeat(2, 1fr); } .grid-2 { grid-template-columns: 1fr; } }
 
   .metric-label { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
-  .metric-value { font-size: 26px; font-weight: 700; margin: 10px 0 4px; letter-spacing: -0.02em; }
+  .metric-value { font-size: 25px; font-weight: 700; margin: 10px 0 4px; letter-spacing: -0.02em; }
   .metric-sub { font-size: 12px; color: var(--muted); }
   .bar-track { height: 7px; border-radius: 999px; background: rgba(255,255,255,0.08); overflow: hidden; margin-top: 12px; }
   .bar-fill { height: 100%; border-radius: 999px; width: 0%; transition: width 0.5s ease; background: linear-gradient(90deg, var(--accent), var(--accent2)); }
@@ -342,19 +428,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .log-box {
     margin-top: 14px; background: rgba(0,0,0,0.42); border: 1px solid rgba(255,255,255,0.06);
     border-radius: 12px; padding: 12px; font-family: "SF Mono", ui-monospace, monospace;
-    font-size: 11.5px; color: #cbd5e1; max-height: 170px; overflow-y: auto; line-height: 1.55;
+    font-size: 11.5px; color: #cbd5e1; max-height: 175px; overflow-y: auto; line-height: 1.55;
     white-space: pre-wrap;
   }
 
-  .video-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
+  .video-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 14px; }
   .video-card { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.07); border-radius: 14px; overflow: hidden; }
-  .video-card video { width: 100%; display: block; background: #000; max-height: 180px; }
+  .video-card video { width: 100%; display: block; background: #000; max-height: 175px; }
   .video-meta { padding: 10px 12px; font-size: 12px; }
   .video-meta .vname { font-weight: 600; word-break: break-all; }
   .video-meta .vsub { color: var(--muted); margin-top: 3px; font-size: 11px; }
   .toast {
     position: fixed; bottom: 20px; right: 20px; padding: 11px 16px; border-radius: 12px;
-    background: rgba(15,23,42,0.95); border: 1px solid rgba(56,189,248,0.4);
+    background: rgba(15,23,42,0.95); border: 1px solid rgba(56,189,248,0.45);
     font-size: 13px; display: none; z-index: 99; box-shadow: 0 10px 30px rgba(0,0,0,0.5);
   }
 </style>
@@ -366,16 +452,37 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="brand">
       <div class="logo">H3</div>
       <div class="title">
-        <h1>Antigravity × Colab Control Center</h1>
-        <p id="subtitle">MiniMax H3 云端算力与生成流水线监控</p>
+        <h1>
+          Antigravity × Colab Control Center
+          <span class="gpu-hero-badge" id="gpuHeroBadge">未开机</span>
+        </h1>
+        <p id="subtitle">MiniMax H3 云端算力、零阻塞硬件遥测与防烧钱自动关机中心</p>
       </div>
     </div>
     <div class="actions">
       <div class="status-pill"><span class="dot" id="statusDot"></span><span id="statusText">检测中...</span></div>
-      <button class="btn-ghost" onclick="refreshAll(true)">↻ 刷新状态</button>
+      <select id="gpuSelect" title="选择要开启或切换的 Colab 显卡型号">
+        <option value="L4" selected>NVIDIA L4 · 24GB (480p 性价比首选)</option>
+        <option value="T4">NVIDIA T4 · 16GB (轻量任务)</option>
+        <option value="A100">NVIDIA A100 · 40/80GB (720p+ 高清)</option>
+        <option value="G4">NVIDIA G4 · Blackwell (Pro+/Ultra)</option>
+        <option value="H100">NVIDIA H100 · 80GB (旗舰极速)</option>
+      </select>
+      <button class="btn-primary" onclick="startOrSwitchGpu()">＋ 开机 / 切卡</button>
       <button class="btn-ghost" onclick="probeTelemetry()">⚡ 探测 GPU/RAM</button>
-      <button class="btn-primary" id="btnStartL4" onclick="startSession('L4')">＋ 开启 L4</button>
-      <button class="btn-danger" id="btnStopAll" onclick="stopAll()">⏻ 一键全关机</button>
+      <button class="btn-danger" onclick="stopAll()">⏻ 一键全关机</button>
+    </div>
+  </div>
+
+  <!-- Sub-bar: Health & Auto-Shutdown Guard -->
+  <div class="subbar">
+    <div class="env-pills" id="envPills">
+      <span class="pill-ok">检测环境中...</span>
+    </div>
+    <div class="env-pills">
+      <span id="autoStopLabel" style="color:var(--muted);">⏱ 闲置自动关机：检测中...</span>
+      <button class="btn-ghost" style="padding:4px 10px;font-size:11.5px;" id="btnToggleAutoStop" onclick="toggleAutoStop()">切换自动关机</button>
+      <button class="btn-ghost" style="padding:4px 10px;font-size:11.5px;" onclick="refreshAll(true)">↻ 立即刷新</button>
     </div>
   </div>
 
@@ -391,7 +498,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="glass">
       <div class="metric-label"><span>GPU 与显存 (VRAM)</span><span class="badge" id="gpuTemp">--°C</span></div>
       <div class="metric-value" id="gpuVram">--</div>
-      <div class="metric-sub" id="gpuModel">未开机或未探测</div>
+      <div class="metric-sub" id="gpuModel">未开机</div>
       <div class="bar-track"><div class="bar-fill" id="vramBar"></div></div>
     </div>
 
@@ -410,7 +517,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- Row 2: Pipeline Steps + Sessions -->
+  <!-- Row 2: Pipeline Steps + Sessions & Videos -->
   <div class="grid-2">
     <div class="glass">
       <div class="section-title">
@@ -436,12 +543,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="toast" id="toast"></div>
 
 <script>
+let _autoStopEnabled = true;
+
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.style.display = 'block';
   clearTimeout(window._t);
-  window._t = setTimeout(() => el.style.display = 'none', 3200);
+  window._t = setTimeout(() => el.style.display = 'none', 3600);
 }
 
 function setBar(id, pct) {
@@ -451,18 +560,54 @@ function setBar(id, pct) {
   el.classList.toggle('warn', v >= 85);
 }
 
+function fmtMMSS(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const m = String(Math.floor(s / 60)).padStart(2, '0');
+  const r = String(s % 60).padStart(2, '0');
+  return `${m}:${r}`;
+}
+
 async function refreshAll(force=false) {
   try {
     const r = await fetch('/api/overview' + (force ? '?force=1' : ''));
     const d = await r.json();
     const u = d.control.usage;
     const online = d.control.online;
+    const activeHw = d.control.sessions.map(s => s.hardware).join(' + ');
 
     document.getElementById('statusDot').className = 'dot' + (online ? ' online' : '');
     document.getElementById('statusText').textContent = online
-      ? `已开机 (${d.control.sessions.map(s=>s.name + '·' + s.hardware).join(', ') || '1 台活跃'})`
+      ? `在线 · ${d.control.sessions.map(s=>s.name).join(', ') || '1 台活跃'}`
       : '已关机（零消耗）';
+    document.getElementById('gpuHeroBadge').textContent = online
+      ? `当前显卡：${activeHw || 'GPU'}`
+      : '未开机 · 0.00 CU/hr';
 
+    // Env health
+    const env = d.env || {};
+    document.getElementById('envPills').innerHTML = `
+      <span class="${env.colab_ok ? 'pill-ok' : 'pill-warn'}">colab CLI ${env.colab_ok ? '✓' : '✗'}</span>
+      <span class="${env.ffmpeg_ok ? 'pill-ok' : 'pill-warn'}">ffmpeg ${env.ffmpeg_ok ? '✓' : '未安装'}</span>
+      <span style="color:var(--muted);">已存成片 ${d.videos.length} 条</span>
+    `;
+
+    // Auto-stop guard status
+    const ag = d.auto_stop || {};
+    _autoStopEnabled = !!ag.enabled;
+    document.getElementById('btnToggleAutoStop').textContent = _autoStopEnabled ? '关闭自动关机' : '开启自动关机';
+    if (!ag.enabled) {
+      document.getElementById('autoStopLabel').textContent = '⏱ 闲置自动关机：已关闭（请手动记得关机）';
+    } else if (!online) {
+      document.getElementById('autoStopLabel').textContent = ag.last_action
+        ? `⏱ ${ag.last_action}`
+        : `⏱ 闲置自动关机：已开启（开机闲置满 ${Math.round((ag.timeout_sec||600)/60)} 分钟自动停卡）`;
+    } else if (ag.remaining_sec != null) {
+      document.getElementById('autoStopLabel').textContent = `⏱ 闲置倒计时：${fmtMMSS(ag.remaining_sec)} 后自动关机`;
+    } else {
+      document.getElementById('autoStopLabel').textContent = '⏱ 正在渲染/忙碌中（自动关机暂停，绝不误关）';
+    }
+
+    // CU card
     document.getElementById('cuBalance').textContent = u.balance != null ? `${u.balance.toFixed(2)} CU` : '--';
     document.getElementById('burnRate').textContent = `${(u.burn_rate || 0).toFixed(2)} CU/hr`;
     document.getElementById('cuRunway').textContent = u.runway_hours != null
@@ -474,7 +619,7 @@ async function refreshAll(force=false) {
     document.getElementById('sessionCount').textContent = `${d.control.sessions.length} 台运行中`;
     const sb = document.getElementById('sessionsBox');
     if (d.control.sessions.length === 0) {
-      sb.innerHTML = '<div style="padding:10px 12px;border-radius:10px;background:rgba(255,255,255,0.03);">当前没有运行中的 Colab 主机（不会扣减 CU）。</div>';
+      sb.innerHTML = '<div style="padding:10px 12px;border-radius:10px;background:rgba(255,255,255,0.03);">当前没有运行中的 Colab 主机（不会扣减 CU）。在顶部选好卡型点「＋ 开机 / 切卡」即可启动。</div>';
     } else {
       sb.innerHTML = d.control.sessions.map(s => `
         <div class="step-item done" style="margin-bottom:8px;">
@@ -525,8 +670,7 @@ async function refreshAll(force=false) {
       `).join('');
     }
 
-    // Telemetry snapshot if cached
-    if (d.telemetry) renderTelemetry(d.telemetry);
+    renderTelemetry(d.telemetry);
   } catch (e) {
     console.error(e);
   }
@@ -535,7 +679,7 @@ async function refreshAll(force=false) {
 function renderTelemetry(t) {
   if (!t || t.offline) {
     document.getElementById('gpuVram').textContent = '已关机';
-    document.getElementById('gpuModel').textContent = '开机后点击“探测 GPU/RAM”查看实时占用';
+    document.getElementById('gpuModel').textContent = '开机后自动或手动探测 GPU / 显存';
     document.getElementById('gpuTemp').textContent = '--°C';
     setBar('vramBar', 0);
     document.getElementById('ramVal').textContent = '--';
@@ -549,7 +693,7 @@ function renderTelemetry(t) {
     return;
   }
   if (t.busy_or_error) {
-    document.getElementById('gpuModel').textContent = '采样忙碌中（稍后再探测）';
+    document.getElementById('gpuModel').textContent = '等待下一帧遥测推送...';
     return;
   }
   if (t.gpu) {
@@ -586,19 +730,28 @@ async function probeTelemetry() {
   const r = await fetch('/api/telemetry', { method: 'POST' });
   const d = await r.json();
   renderTelemetry(d);
-  toast(d.gpu ? `探测成功：${d.gpu.name}` : (d.offline ? '当前未开机' : '云端正在忙碌采样中'));
+  toast(d.gpu ? `探测成功：${d.gpu.name}` : (d.offline ? '当前未开机' : '已使用最近遥测快照'));
 }
 
-async function startSession(gpu) {
+async function startOrSwitchGpu() {
+  const gpu = document.getElementById('gpuSelect').value;
+  if (!confirm(`确定启动 / 切换到 Colab ${gpu} 实例？（若已有旧机器运行，将先自动关闭旧机防止双倍扣费）`)) return;
   toast(`正在申请 Colab ${gpu} 主机（约 30~90 秒）...`);
-  const r = await fetch('/api/start?gpu=' + gpu, { method: 'POST' });
+  const r = await fetch('/api/start?gpu=' + encodeURIComponent(gpu) + '&replace=1', { method: 'POST' });
   const d = await r.json();
-  toast(d.ok ? `开机成功：${d.session}` : `开机失败：${d.error}`);
+  toast(d.ok ? `开机成功：${d.session} (${gpu})` : `开机失败：${d.error}`);
   refreshAll(true);
 }
 
+async function toggleAutoStop() {
+  const next = _autoStopEnabled ? 0 : 1;
+  await fetch('/api/autostop?enabled=' + next, { method: 'POST' });
+  toast(next ? '已开启闲置 10 分钟自动关机' : '已关闭闲置自动关机');
+  refreshAll(false);
+}
+
 async function stopOne(name) {
-  if (!confirm(`确定关闭会话 ${name}？（/content 临时盘里的权重会清空）`)) return;
+  if (!confirm(`确定关闭会话 ${name}？（/content 临时盘里的权重会清空，下次开机需重拉 5~7 分钟）`)) return;
   toast(`正在关闭 ${name}...`);
   await fetch('/api/stop?session=' + encodeURIComponent(name), { method: 'POST' });
   toast(`已关闭 ${name}`);
@@ -614,7 +767,7 @@ async function stopAll() {
 }
 
 refreshAll(true);
-setInterval(() => refreshAll(false), 6000);
+setInterval(() => refreshAll(false), 5000);
 </script>
 </body>
 </html>
@@ -652,14 +805,42 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/overview":
             force = qs.get("force", ["0"])[0] == "1"
             control = get_control_plane(force=force)
+            pipe = get_pipeline_state()
+
+            # Prefer fresh live_telemetry streamed from active render pipeline (zero kernel contention!)
+            live_tele = pipe.get("live_telemetry")
+            live_ts = pipe.get("live_telemetry_ts", 0)
+            if not control["online"]:
+                tele = {"offline": True}
+            elif live_tele and (time.time() - live_ts < 45):
+                tele = live_tele
+            else:
+                with _CACHE_LOCK:
+                    tele = _TELEMETRY_CACHE["data"]
+
             with _CACHE_LOCK:
-                tele = _TELEMETRY_CACHE["data"] if control["online"] else {"offline": True}
+                ag_enabled = _AUTO_STOP_STATE["enabled"]
+                ag_timeout = _AUTO_STOP_STATE["timeout_sec"]
+                ag_idle_since = _AUTO_STOP_STATE["idle_since"]
+                ag_last = _AUTO_STOP_STATE["last_action"]
+
+            remaining = None
+            if ag_enabled and control["online"] and ag_idle_since is not None:
+                remaining = max(0.0, ag_timeout - (time.time() - ag_idle_since))
+
             self._send_json(
                 {
                     "control": control,
                     "telemetry": tele,
-                    "pipeline": get_pipeline_state(),
+                    "pipeline": pipe,
                     "videos": list_local_videos(),
+                    "env": get_env_health(),
+                    "auto_stop": {
+                        "enabled": ag_enabled,
+                        "timeout_sec": ag_timeout,
+                        "remaining_sec": remaining,
+                        "last_action": ag_last,
+                    },
                 }
             )
             return
@@ -691,6 +872,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if not control["sessions"]:
                 self._send_json({"offline": True})
                 return
+            pipe = get_pipeline_state()
+            if pipe.get("status") == "running" and pipe.get("live_telemetry"):
+                self._send_json(pipe["live_telemetry"])
+                return
             sname = control["sessions"][0]["name"]
             tele = probe_hardware_telemetry(sname)
             with _CACHE_LOCK:
@@ -699,10 +884,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json(tele)
             return
 
+        if path == "/api/autostop":
+            enabled = qs.get("enabled", ["1"])[0] == "1"
+            with _CACHE_LOCK:
+                _AUTO_STOP_STATE["enabled"] = enabled
+                _AUTO_STOP_STATE["idle_since"] = None
+            self._send_json({"ok": True, "enabled": enabled})
+            return
+
         if path == "/api/start":
-            gpu = qs.get("gpu", ["L4"])[0]
+            gpu = qs.get("gpu", ["L4"])[0].upper()
+            replace = qs.get("replace", ["1"])[0] == "1"
+            if replace:
+                control = get_control_plane(force=True)
+                for s in control["sessions"]:
+                    if s["name"] != "?":
+                        run_colab(["stop", "-s", s["name"]], timeout=30)
             sname = f"h3-{gpu.lower()}-{time.strftime('%H%M%S')}"
             rc, out, err = run_colab(["new", "-s", sname, "--gpu", gpu], timeout=120)
+            get_control_plane(force=True)
+            with _CACHE_LOCK:
+                _AUTO_STOP_STATE["idle_since"] = None
             self._send_json({"ok": rc == 0, "session": sname, "error": (err or out).strip()})
             return
 
@@ -712,11 +914,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 for s in control["sessions"]:
                     if s["name"] != "?":
                         run_colab(["stop", "-s", s["name"]], timeout=30)
+                get_control_plane(force=True)
                 self._send_json({"ok": True})
                 return
             sname = qs.get("session", [""])[0]
             if sname:
                 run_colab(["stop", "-s", sname], timeout=30)
+                get_control_plane(force=True)
             self._send_json({"ok": True})
             return
 
@@ -731,6 +935,7 @@ def main() -> None:
     args = parser.parse_args()
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    threading.Thread(target=idle_guard_loop, daemon=True).start()
     server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
     url = f"http://{args.host}:{args.port}/"
     print(f"[dashboard] Serving {url} (Ctrl-C to stop)", flush=True)

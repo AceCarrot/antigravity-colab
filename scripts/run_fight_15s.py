@@ -78,6 +78,14 @@ def run_colab(args: list[str], input_text: str | None = None, tracker: PipelineT
     assert proc.stdout is not None
     for line in proc.stdout:
         line = line.rstrip()
+        if line.startswith("LIVE_TELEMETRY=") and tracker:
+            try:
+                tracker.state["live_telemetry"] = json.loads(line.split("LIVE_TELEMETRY=", 1)[1])
+                tracker.state["live_telemetry_ts"] = time.time()
+                tracker._save()
+            except Exception:
+                pass
+            continue
         if line and tracker:
             tracker.log(line)
         elif line:
@@ -147,6 +155,31 @@ while time.time() - t0 < 840:
         if st.get("completed") or entry.get("outputs"):
             break
     elapsed = int(time.time() - t0)
+    if elapsed > 0 and elapsed % 10 == 0:
+        try:
+            import os, subprocess
+            tele = {{"gpu": None, "ram": None, "cpu": None, "disk": None, "comfy": {{"alive": True, "queue_running": 1, "queue_pending": 0}}}}
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
+                text=True, timeout=3
+            ).strip().splitlines()[0]
+            p = [x.strip() for x in out.split(",")]
+            tele["gpu"] = {{"name": p[0], "util_pct": float(p[1]), "vram_used_mb": float(p[2]), "vram_total_mb": float(p[3]), "temp_c": float(p[4])}}
+            mem = {{}}
+            for ln in open("/proc/meminfo"):
+                k, v = ln.split(":", 1)
+                mem[k.strip()] = int(v.strip().split()[0])
+            tk, ak = mem.get("MemTotal", 0), mem.get("MemAvailable", 0)
+            uk = max(0, tk - ak)
+            tele["ram"] = {{"used_gb": round(uk/1024/1024, 2), "total_gb": round(tk/1024/1024, 2), "pct": round(uk/tk*100, 1) if tk else 0.0}}
+            l1, _, _ = os.getloadavg()
+            c = os.cpu_count() or 1
+            tele["cpu"] = {{"cores": c, "load1": round(l1, 2), "pct": round(min(100.0, l1/c*100), 1)}}
+            du = shutil.disk_usage("/content")
+            tele["disk"] = {{"used_gb": round(du.used/1e9, 1), "total_gb": round(du.total/1e9, 1), "free_gb": round(du.free/1e9, 1), "pct": round(du.used/du.total*100, 1) if du.total else 0.0}}
+            print("LIVE_TELEMETRY=" + json.dumps(tele), flush=True)
+        except Exception:
+            pass
     if elapsed > 0 and elapsed % 20 == 0:
         print(f"Sampling {name}... {{elapsed}}s elapsed", flush=True)
     time.sleep(5)
