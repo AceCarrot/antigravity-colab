@@ -43,6 +43,15 @@ fi
 
 chmod +x "$REPO_DIR/scripts/runner.py" "$REPO_DIR/scripts/colab_worker.py" "$REPO_DIR/scripts/dashboard.py" "$REPO_DIR/scripts/cli_entry.py"
 
+echo "==> 2b. Installing global 'h3-colab' wrapper into ~/.local/bin/h3-colab..."
+mkdir -p "$HOME/.local/bin"
+cat > "$HOME/.local/bin/h3-colab" <<EOF
+#!/usr/bin/env bash
+exec python3 "$REPO_DIR/scripts/cli_entry.py" "\$@"
+EOF
+chmod +x "$HOME/.local/bin/h3-colab"
+echo "    Installed: $HOME/.local/bin/h3-colab -> $REPO_DIR"
+
 echo ""
 echo "==> 3. One-time Google OAuth2 sign-in (uses YOUR own Google account):"
 echo "    Run this command once to authorize Google Colab:"

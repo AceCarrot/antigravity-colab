@@ -12,7 +12,7 @@ description: >-
 
 This skill orchestrates headless **MiniMax H3** video generation on **Google Colab** using the official `google-colab-cli`, local scripts (`scripts/runner.py`, `scripts/dashboard.py`), and a glassmorphism local Control Center Dashboard.
 
-> **Path resolution**: Run commands from the `antigravity-colab` repository root (or use the installed `h3-colab` command if installed via `./install.sh` / `uv tool install`).
+> **Command resolution**: Prefer the global `h3-colab` command (or `~/.local/bin/h3-colab`, installed automatically by `./install.sh`) so this skill works from **any workspace or new conversation**.
 
 ## Hard Safety Rules (NEVER VIOLATE)
 
@@ -34,22 +34,22 @@ This skill orchestrates headless **MiniMax H3** video generation on **Google Col
 
 ## Standard Commands
 
+*(If `h3-colab` is not on `PATH`, invoke `~/.local/bin/h3-colab`.)*
+
 ### 1. Open Control Center Web Dashboard (`http://127.0.0.1:8765/`)
 ```bash
-python3 scripts/dashboard.py --port 8765 --open
-# or if installed as CLI:
-h3-colab dashboard --port 8765 --open
+~/.local/bin/h3-colab dashboard --port 8765 --open
 ```
 
 ### 2. Check CU Balance & Active Sessions
 ```bash
-python3 scripts/runner.py usage
-python3 scripts/runner.py status
+~/.local/bin/h3-colab usage
+~/.local/bin/h3-colab status
 ```
 
 ### 3. One-Click Single Video (T2V, L4 480p)
 ```bash
-python3 scripts/runner.py run \
+~/.local/bin/h3-colab run \
   --gpu L4 \
   --mode t2v \
   --prompt "<cinematic prompt>" \
@@ -58,7 +58,7 @@ python3 scripts/runner.py run \
 
 ### 4. One-Click Reference-to-Video / Image-to-Video (R2V / I2V, L4 480p)
 ```bash
-python3 scripts/runner.py run \
+~/.local/bin/h3-colab run \
   --gpu L4 \
   --mode r2v \
   --ref-image "/path/to/reference.png" \
@@ -68,10 +68,10 @@ python3 scripts/runner.py run \
 
 ### 5. One-Click Batch Generation (Recommended for CU Efficiency)
 ```bash
-python3 scripts/runner.py run --batch examples/batch_t2v_sample.json
+~/.local/bin/h3-colab run --batch /path/to/batch.json
 ```
 
 ### 6. Emergency / One-Click Shutdown All Sessions
 ```bash
-python3 scripts/runner.py stop --all
+~/.local/bin/h3-colab stop --all
 ```
